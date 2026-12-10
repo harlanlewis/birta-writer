@@ -6,6 +6,12 @@
 
 ---
 
+## [2026.1210.0] - 2026, December 10
+
+_No user-visible changes; internal work only._
+
+---
+
 ## [2026.1126.0] - 2026, November 26
 
 ### Changed
