@@ -2855,7 +2855,7 @@
         "@milkdown/prose": "7.23.0",
         "@milkdown/transformer": "7.23.0",
         "@milkdown/utils": "7.23.0",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.0",
         "harper.js": "^3.2.0",
         "katex": "^0.19.1",
         "mathjs": "^15.2.0",
