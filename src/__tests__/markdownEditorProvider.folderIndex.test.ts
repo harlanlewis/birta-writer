@@ -4,11 +4,15 @@
  * change on disk is re-sent to it. Driven through the real message handler
  * and the real `**\/*` watcher; the indexing itself is folderIndex.test.ts's.
  */
+import { realpath } from "node:fs/promises";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as vscode from "vscode";
 import { makeFakeTextDocument, resetTextDocumentMocks } from "../../__mocks__/vscode";
 import { MarkdownEditorProvider } from "../MarkdownEditorProvider";
 import type { FolderIndex } from "../../shared/folderIndex";
+
+// workspace.fs has no canonical path operation.
+vi.mock("node:fs/promises", () => ({ realpath: vi.fn() }));
 
 const makeContext = () =>
     ({
@@ -54,13 +58,18 @@ function stubSettings(): void {
 /** The workspace on disk: path → text. */
 let files: Record<string, string>;
 
-function mountWorkspace(root: string, contents: Record<string, string>): void {
+function mountWorkspace(root: string, contents: Record<string, string>, ...siblings: string[]): void {
     files = contents;
-    vscode.workspace.workspaceFolders = [{ uri: vscode.Uri.file(root) }];
+    vscode.workspace.workspaceFolders = [root, ...siblings].map((folder) => ({ uri: vscode.Uri.file(folder) }));
     getWorkspaceFolder.mockImplementation((uri: vscode.Uri) =>
-        uri.fsPath.startsWith(root + "/") ? { uri: vscode.Uri.file(root) } : undefined);
+        uri.fsPath === root || uri.fsPath.startsWith(root + "/") ? { uri: vscode.Uri.file(root) } : undefined);
     findFiles.mockImplementation(async () => Object.keys(files).map((p) => vscode.Uri.file(p)));
     readFile.mockImplementation(async (uri: vscode.Uri) => new TextEncoder().encode(files[uri.fsPath] ?? ""));
+    vi.mocked(realpath).mockImplementation(async (file) => String(file));
+    vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+        if (Object.hasOwn(files, uri.fsPath)) { return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: 0 }; }
+        throw new Error("ENOENT");
+    });
 }
 
 async function open(path: string, provider = new MarkdownEditorProvider(makeContext())) {
@@ -205,6 +214,49 @@ describe("MarkdownEditorProvider: the folder index", () => {
         expect(msg!.self).toBe("note.md");
         expect(msg!.index!.rootName).toBe("ws");
         expect(msg!.index!.edges.map((e) => [e.from, e.to])).toEqual([["other.md", "note.md"]]);
+    });
+
+    it("a shorter same-name note in a sibling root should not steal a backlink", async () => {
+        mountWorkspace("/workspace-vault", {
+            "/workspace-vault/source.md": "See [[note]].\n",
+            "/workspace-vault/deep/note.md": "# Own note\n",
+            "/a/note.md": "# Other note\n",
+        }, "/a");
+        findFiles.mockImplementation(async (glob: string | vscode.RelativePattern) => Object.keys(files)
+            .filter((file) => typeof glob === "string" || file.startsWith(glob.base + "/"))
+            .map((file) => vscode.Uri.file(file)));
+        const { handler, panel } = await open("/workspace-vault/source.md");
+
+        await handler({ type: "requestFolderIndex" });
+        await settle();
+
+        expect(sent(panel)[0]!.index!.edges.map((e) => [e.from, e.to])).toEqual([["source.md", "deep/note.md"]]);
+    });
+
+    it("a re-added root should rebuild from current notes when asked without reading notes on membership changes", async () => {
+        const contents: Record<string, string> = { "/ws/note.md": "# Note\n" };
+        mountWorkspace("/ws", contents);
+        const { handler, panel } = await open("/ws/note.md");
+        const foldersChanged = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.calls[0]![0];
+        await handler({ type: "requestFolderIndex" });
+        await settle();
+
+        vscode.workspace.workspaceFolders = undefined;
+        getWorkspaceFolder.mockReturnValue(undefined);
+        foldersChanged({ added: [], removed: [{ uri: vscode.Uri.file("/ws"), name: "ws", index: 0 }] });
+        contents["/ws/note.md"] += "\nSee [[new]].\n";
+        contents["/ws/new.md"] = "# New while unmounted\n";
+        mountWorkspace("/ws", contents);
+        readFile.mockClear();
+        foldersChanged({ added: [{ uri: vscode.Uri.file("/ws"), name: "ws", index: 0 }], removed: [] });
+        await vi.advanceTimersByTimeAsync(1000);
+        await settle();
+        expect(readFile).not.toHaveBeenCalled();
+        expect(sent(panel).map((msg) => msg.self)).toEqual(["note.md"]);
+
+        await handler({ type: "requestFolderIndex" });
+        await settle();
+        expect(sent(panel)[1]!.index!.edges.map((e) => [e.from, e.to])).toEqual([["note.md", "new.md"]]);
     });
 
     it("a document in no workspace folder should get no index, even when a workspace is open", async () => {

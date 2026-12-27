@@ -29,7 +29,7 @@ import * as path from "path";
 import { DOCUMENT_EXTENSIONS } from "../shared/documentExtensions";
 import type { FolderEdge, FolderIndex, FolderNode } from "../shared/folderIndex";
 import { readNote, type NoteReading } from "../shared/noteLinks";
-import { resolveLinkPath, resolveWikiTarget, type ResolverIo } from "./utils/linkResolver";
+import { resolveLinkPath, resolveWikiTarget, type ResolverIo, type WikiScope } from "./utils/linkResolver";
 
 /**
  * How many notes one index holds. Enough for a working vault; a folder past
@@ -60,6 +60,8 @@ export interface FolderIndexIo {
     modified?(fsPath: string): Promise<number | null>;
     /** Every file in the workspace (absolute fsPaths): what a reference resolves against. */
     fileIndex(): Promise<readonly string[]>;
+    /** Owning-folder preference and containment check, shared with click resolution. */
+    wikiScopeForBuild?(): (fsPath: string) => WikiScope;
     /** `birta.smartLinks` for documents under `root`. */
     smartLinks(root: string): boolean;
     /** Let the host's event loop run; called between batches of resolutions. */
@@ -241,13 +243,32 @@ export class FolderIndexer {
             touched = true;
         }
         if (isNotePath(fsPath) || path.extname(fsPath) === "") {
-            for (const s of this.roots.values()) {
-                if (!s.building && s.resolutions.size === 0 && s.index === null) { continue; }
-                s.resolutions.clear();
-                s.index = null;
-                s.generation++;
-                touched = true;
-            }
+            return this.invalidateResolutions() || touched;
+        }
+        return touched;
+    }
+
+    workspaceFoldersChanged(removedRoots: readonly string[]): void {
+        // The watcher no longer covers a removed root. A later re-add must
+        // re-list and re-read it instead of reviving the old note snapshot.
+        for (const root of removedRoots) {
+            const s = this.roots.get(root);
+            if (!s) { continue; }
+            s.notes = null;
+            s.readings.clear();
+            s.modified.clear();
+        }
+        this.invalidateResolutions();
+    }
+
+    private invalidateResolutions(): boolean {
+        let touched = false;
+        for (const s of this.roots.values()) {
+            if (!s.building && s.resolutions.size === 0 && s.index === null) { continue; }
+            s.resolutions.clear();
+            s.index = null;
+            s.generation++;
+            touched = true;
         }
         return touched;
     }
@@ -314,6 +335,7 @@ export class FolderIndexer {
         // per directory rather than walking the file list once per link, and
         // keep the answers across assemblies until the file set changes.
         const memo = s.resolutions;
+        const wikiScope = smartLinks ? this.io.wikiScopeForBuild?.() : undefined;
         let resolvedFresh = 0;
         const resolve = async (docFsPath: string, target: string, wiki: boolean): Promise<string | null> => {
             const key = `${wiki ? "w" : "l"}\u0000${smartLinks ? 1 : 0}\u0000${path.dirname(docFsPath)}\u0000${target}`;
@@ -324,7 +346,7 @@ export class FolderIndexer {
             if (++resolvedFresh % RESOLVE_BATCH === 0) { await this.io.yieldToHost?.(); }
             const ctx = { docFsPath, workspaceRootFsPath: root, smartLinks };
             const abs = wiki && smartLinks
-                ? await resolveWikiTarget(target, ctx, resolverIo)
+                ? await resolveWikiTarget(target, ctx, { ...resolverIo, ...wikiScope?.(docFsPath) })
                 : await resolveLinkPath(target, ctx, resolverIo);
             if (live()) { memo.set(key, abs); }
             return abs;

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In multi-root VS Code workspaces, a large folder no longer blocks link suggestions in another local workspace folder. With `birta.smartLinks` on, bare wikilinks also prefer a matching Markdown note in the current note's workspace folder.
+
 ---
 
 ## [2026.1210.0] - 2026, December 10

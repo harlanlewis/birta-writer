@@ -386,6 +386,7 @@ export const workspace = {
     }),
     createFileSystemWatcher: vi.fn(makeFakeFileSystemWatcher),
     findFiles: vi.fn(async (): Promise<URI[]> => []),
+    onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeTextDocument: vi.fn(
         (listener: (e: FakeTextDocumentChangeEvent) => void) => {
             textDocumentChangeListeners.push(listener);

@@ -41,6 +41,8 @@ export function preferredLinkForm(item: LinkTargetSuggestionItem, query: string)
     return query.trim().startsWith("/") ? item.rootRelative : item.relative;
 }
 
+export const LINK_TARGET_LIMIT = 20;
+
 /**
  * Filters items to case-insensitive substring matches of `query` (checked
  * against both forms so "../notion" and "/write/notion" both hit) and sorts
@@ -51,24 +53,20 @@ export function preferredLinkForm(item: LinkTargetSuggestionItem, query: string)
 export function rankLinkTargets(
     items: readonly LinkTargetSuggestionItem[],
     query: string,
-    limit = 20,
+    limit = LINK_TARGET_LIMIT,
 ): LinkTargetSuggestionItem[] {
     const trimmed = query.trim();
     // A leading "./" is an explicit relative prefix, not part of the file path.
     const q = trimmed.replace(/^\.\//, "").toLowerCase();
     return items
         .filter((item) =>
-            item.relative.toLowerCase().includes(q) ||
-            item.rootRelative.toLowerCase().includes(q))
-        .filter((item) => preferredLinkForm(item, trimmed) !== trimmed)
+            (item.relative.toLowerCase().includes(q) || item.rootRelative.toLowerCase().includes(q)) &&
+            preferredLinkForm(item, trimmed) !== trimmed)
         .sort((a, b) => {
             const aMd = MARKDOWN_EXT_REGEX.test(a.rootRelative);
             const bMd = MARKDOWN_EXT_REGEX.test(b.rootRelative);
             if (aMd !== bMd) { return aMd ? -1 : 1; }
-            if (a.rootRelative.length !== b.rootRelative.length) {
-                return a.rootRelative.length - b.rootRelative.length;
-            }
-            return a.rootRelative.localeCompare(b.rootRelative);
+            return a.rootRelative.length - b.rootRelative.length || a.rootRelative.localeCompare(b.rootRelative);
         })
         .slice(0, limit);
 }
