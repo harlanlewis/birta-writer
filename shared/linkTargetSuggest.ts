@@ -58,19 +58,15 @@ export function rankLinkTargets(
     const trimmed = query.trim();
     // A leading "./" is an explicit relative prefix, not part of the file path.
     const q = trimmed.replace(/^\.\//, "").toLowerCase();
-    const ranked = items
+    return items
         .filter((item) =>
-            item.relative.toLowerCase().includes(q) ||
-            item.rootRelative.toLowerCase().includes(q))
-        .filter((item) => preferredLinkForm(item, trimmed) !== trimmed)
+            (item.relative.toLowerCase().includes(q) || item.rootRelative.toLowerCase().includes(q)) &&
+            preferredLinkForm(item, trimmed) !== trimmed)
         .sort((a, b) => {
             const aMd = MARKDOWN_EXT_REGEX.test(a.rootRelative);
             const bMd = MARKDOWN_EXT_REGEX.test(b.rootRelative);
             if (aMd !== bMd) { return aMd ? -1 : 1; }
-            if (a.rootRelative.length !== b.rootRelative.length) {
-                return a.rootRelative.length - b.rootRelative.length;
-            }
-            return a.rootRelative.localeCompare(b.rootRelative);
-        });
-    return ranked.length > limit ? ranked.slice(0, limit) : ranked;
+            return a.rootRelative.length - b.rootRelative.length || a.rootRelative.localeCompare(b.rootRelative);
+        })
+        .slice(0, limit);
 }
