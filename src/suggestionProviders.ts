@@ -15,22 +15,22 @@
  * webview image URI back into the path the file spells (`imageUriMapFor`),
  * which the path completer has to feed for the previews it offers.
  *
- * Both caches are keyed on time alone. The file index can only change on a
- * create or delete, so the provider's `**\/*` watcher clears it through
- * `invalidateFor` on those two events (MAR-208). The front-matter scan
- * changes on those and on an edit to a scanned file's front matter; the
- * watcher clears it on create and delete of a file it reads
- * (`isFrontMatterScanned`) and the TTL alone covers the edit, because a scan
+ * File creates and deletes clear the workspace link list and any containing
+ * folder lists (MAR-208). Workspace membership changes clear all link lists.
+ * The watcher clears front-matter suggestions on create or delete of a file
+ * it reads (`isFrontMatterScanned`); the TTL alone covers edits, because a scan
  * is a 500-file read and a keystroke must not cost it, any more than a photo
  * landing in the workspace may.
  */
-import { IMAGE_EXTENSIONS } from "../shared/imageExtensions";
+import { realpath } from "node:fs/promises";
 import * as path from "path";
 import * as vscode from "vscode";
 import { DOCUMENT_EXTENSIONS } from "../shared/documentExtensions";
 import { extractListValuesByKey, rankListValues } from "../shared/frontmatterSuggestions";
-import { isLocalPathQuery, rankLinkTargets } from "../shared/linkTargetSuggest";
+import { IMAGE_EXTENSIONS } from "../shared/imageExtensions";
+import { isLocalPathQuery, LINK_TARGET_LIMIT, rankLinkTargets } from "../shared/linkTargetSuggest";
 import { smallestPaths } from "./folderIndex";
+import type { WikiScope } from "./utils/linkResolver";
 import { buildLinkTargetItems } from "./utils/linkTargetSuggestions";
 import { postToWebview } from "./webviewMessaging";
 
@@ -69,33 +69,58 @@ export interface SuggestionHost {
 
 const IGNORED_ENTRIES = new Set(["node_modules", ".git", "dist", ".DS_Store", "out", ".vscode-test"]);
 
+// Leave authority-bearing file URIs (including UNC shares) on the existing
+// VS Code search path rather than adding direct Node I/O against them.
+function isLocalFile(uri: vscode.Uri): boolean {
+    return uri.scheme === "file" && uri.authority === "";
+}
+
+function isUnder(root: string, file: string): boolean {
+    const relative = path.relative(root, file);
+    return relative !== "" && relative !== ".."
+        && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
 export class SuggestionProviders {
     // Workspace-wide frontmatter list-value scan, cached for a short TTL so
     // repeated "+" menu opens stay snappy (fsPath → key → list values).
     private _fmScanCache: { perFile: Map<string, ReadonlyMap<string, string[]>>; expires: number } | undefined;
     private static readonly _FM_SCAN_TTL_MS = 30_000;
 
-    // Workspace file list cache for link target suggestions and smart link
-    // resolution: one findFiles sweep, cached briefly so a click or keystroke
-    // burst never pays it twice.
-    private _linkFileCache: { uris: vscode.Uri[]; expires: number } | undefined;
+    // Separate lazy searches for a folder's own candidates and the legacy
+    // workspace-wide fallback. A promise in the cache also coalesces cold requests.
+    private readonly _linkFileCache = new Map<string, {
+        root: vscode.Uri | undefined;
+        files: Promise<readonly string[]>;
+        expires: number;
+    }>();
     private static readonly _LINK_FILE_TTL_MS = 10_000;
-    /** How many workspace files the link index keeps: the first this many by path. */
+    /** Maximum files retained per folder or in the workspace fallback. */
     static readonly LINK_FILE_CAP = 2000;
 
     constructor(private readonly host: SuggestionHost) {}
 
     /**
      * A file was created or deleted (which is also what a rename fires): the
-     * file index is stale, and the front-matter scan is too when the file is
-     * one it reads. Clearing is O(1); either slot is rebuilt lazily on its
-     * next ask.
+     * workspace and containing-folder link lists are stale, as is the
+     * front-matter scan when it reads that file. Rebuild only on demand.
      */
     invalidateFor(uri: vscode.Uri): void {
-        this._linkFileCache = undefined;
+        this._linkFileCache.delete("");
+        if (isLocalFile(uri)) {
+            const file = uri.fsPath;
+            for (const [key, entry] of this._linkFileCache) {
+                const root = entry.root!.fsPath;
+                if (file === root || isUnder(root, file)) { this._linkFileCache.delete(key); }
+            }
+        }
         if (isFrontMatterScanned(uri.fsPath)) {
             this._fmScanCache = undefined;
         }
+    }
+
+    invalidateLinkFileIndex(): void {
+        this._linkFileCache.clear();
     }
 
     /**
@@ -218,7 +243,7 @@ export class SuggestionProviders {
     }
 
     /**
-     * Workspace-wide file suggestions for link URL inputs (link popup /
+     * Folder-local file suggestions for link URL inputs (link popup /
      * insert-link prompt): case-insensitive substring match on the path,
      * markdown files first. Each match is replied in BOTH document-relative
      * and root-relative form; the WebView picks the form matching what the
@@ -240,46 +265,131 @@ export class SuggestionProviders {
             post([]);
             return;
         }
-        const workspaceRoot = this.host.workspaceRootFor(document);
-        if (!workspaceRoot) {
-            post([]);
+        const root = this.owningLinkRoot(document.uri);
+        if (!root) {
+            // A loose file's path base is not an owning folder or a new search scope.
+            const base = this.host.workspaceRootFor(document);
+            post(base ? rankLinkTargets(buildLinkTargetItems(
+                await this.getLinkFileIndex(), document.uri.fsPath, base,
+            ), query) : []);
             return;
         }
 
-        const uris = await this.getLinkFileIndex();
+        const files = await this.cachedLinkIndex(root);
+        if (files === null) { post([]); return; }
+        const ranked = rankLinkTargets(buildLinkTargetItems(files, document.uri.fsPath, root.fsPath), query, Infinity);
+        const allowed = this.localTargetGuard(root);
+        const visible: typeof ranked = [];
+        for (let offset = 0; offset < ranked.length && visible.length < LINK_TARGET_LIMIT;) {
+            const batch = ranked.slice(offset, offset + LINK_TARGET_LIMIT - visible.length);
+            const accepted = await Promise.all(batch.map((item) => allowed(path.join(root.fsPath, item.rootRelative))));
+            for (let i = 0; i < batch.length; i++) {
+                if (accepted[i]) { visible.push(batch[i]!); }
+            }
+            offset += batch.length;
+        }
+        post(this.owningLinkRoot(document.uri)?.toString() === root.toString() ? visible : []);
+    }
 
-        const candidates = buildLinkTargetItems(
-            uris.map((u) => u.fsPath),
-            document.uri.fsPath,
-            workspaceRoot,
-        );
-        post(rankLinkTargets(candidates, query));
+    private owningLinkRoot(uri: vscode.Uri): vscode.Uri | undefined {
+        if (!isLocalFile(uri)) { return undefined; }
+        const root = vscode.workspace.getWorkspaceFolder(uri)?.uri;
+        return root && isLocalFile(root) ? root : undefined;
     }
 
     /**
-     * Workspace file index shared by link-target autocomplete and smart link
-     * resolution: one findFiles sweep, cached briefly so a click or keystroke
-     * burst never pays it twice.
+     * Check only candidates about to be used, not the entire walk. Checking
+     * the real path catches symlinked parent directories as well as file links.
+     * An explicitly opened symlink root is valid: resolve it once per request.
      */
-    async getLinkFileIndex(): Promise<readonly vscode.Uri[]> {
-        const now = Date.now();
-        if (!this._linkFileCache || now >= this._linkFileCache.expires) {
-            // Uncapped, then cut to the first LINK_FILE_CAP by path. A
-            // `maxResults` on `findFiles` keeps whichever files the walk met
-            // first, and that order is not stable between runs, so above the
-            // cap a `[[Foo]]` could resolve on one open and dangle on the next
-            // (the folder index's own cut had the same shape, MAR-492). The
-            // walk is the one Quick Open runs; what the cap bounds is what is
-            // kept, not what is visited.
-            const listed = await vscode.workspace.findFiles(
-                "**/*",
-                "{**/node_modules/**,**/.git/**,**/dist/**,**/releases/**}",
-            );
-            const byPath = new Map(listed.map((u) => [u.fsPath, u] as const));
-            const { kept } = smallestPaths(byPath.keys(), SuggestionProviders.LINK_FILE_CAP);
-            const uris = kept.map((p) => byPath.get(p)!);
-            this._linkFileCache = { uris, expires: now + SuggestionProviders._LINK_FILE_TTL_MS };
+    private localTargetGuard(root: vscode.Uri): (file: string) => Promise<boolean> {
+        let realRoot: Promise<string> | undefined;
+        return async (file) => {
+            try {
+                const [base, target] = await Promise.all([realRoot ??= realpath(root.fsPath), realpath(file)]);
+                return isUnder(base, target)
+                    && (await vscode.workspace.fs.stat(vscode.Uri.file(target))).type === vscode.FileType.File;
+            } catch {
+                return false;
+            }
+        };
+    }
+
+    /** Reuse canonical checks for repeated targets within one graph build. */
+    wikiScopeForGraph(): (fsPath: string) => WikiScope {
+        const roots = new Map<string, (file: string) => Promise<boolean>>();
+        return (fsPath) => this.wikiIndexFor(vscode.Uri.file(fsPath), roots);
+    }
+
+    wikiIndexFor(document: vscode.Uri, buildGuards?: Map<string, (file: string) => Promise<boolean>>): WikiScope {
+        const root = this.owningLinkRoot(document);
+        if (!root) { return {}; }
+        const key = root.toString();
+        let allowed = buildGuards?.get(key);
+        if (!allowed) {
+            const check = this.localTargetGuard(root);
+            if (buildGuards) {
+                const checked = new Map<string, Promise<boolean>>();
+                allowed = (file) => {
+                    let answer = checked.get(file);
+                    if (!answer) { checked.set(file, answer = check(file)); }
+                    return answer;
+                };
+                buildGuards.set(key, allowed);
+            } else {
+                allowed = check;
+            }
         }
-        return this._linkFileCache.uris;
+        const stillOwnsDocument = () => this.owningLinkRoot(document)?.toString() === key;
+        return {
+            getPreferredWikiIndex: async () => {
+                let files = await this.cachedLinkIndex(root);
+                if (files === null && stillOwnsDocument()) { files = await this.cachedLinkIndex(root); }
+                // If still stale, cancel rather than interpreting it as a miss
+                // and opening a same-name file in a different folder.
+                return stillOwnsDocument() ? files : null;
+            },
+            // The workspace-wide fallback must not re-admit a rejected local path.
+            acceptWikiTarget: async (file) =>
+                (!isUnder(root.fsPath, file) || await allowed(file)) && stillOwnsDocument(),
+        };
+    }
+
+    /** Retain the original workspace-wide fallback and its cap. */
+    async getLinkFileIndex(): Promise<readonly string[]> {
+        return await this.cachedLinkIndex() ?? [];
+    }
+
+    private async cachedLinkIndex(root?: vscode.Uri): Promise<readonly string[] | null> {
+        const key = root?.toString() ?? "";
+        let entry = this._linkFileCache.get(key);
+        if (!entry || Date.now() >= entry.expires) {
+            // Cap after the walk: findFiles does not promise a stable traversal order.
+            entry = { root, files: this.listLinkFiles(root), expires: Infinity };
+            this._linkFileCache.set(key, entry);
+        }
+        try {
+            const files = await entry.files;
+            // A workspace edit during the search must not publish the old listing.
+            if (this._linkFileCache.get(key) !== entry) { return null; }
+            if (entry.expires === Infinity) { entry.expires = Date.now() + SuggestionProviders._LINK_FILE_TTL_MS; }
+            return files;
+        } catch (error) {
+            if (this._linkFileCache.get(key) === entry) { this._linkFileCache.delete(key); }
+            throw error;
+        }
+    }
+
+    private async listLinkFiles(root?: vscode.Uri): Promise<readonly string[]> {
+        const listed = await vscode.workspace.findFiles(
+            root ? new vscode.RelativePattern(root, "**/*") : "**/*",
+            "{**/node_modules/**,**/.git/**,**/dist/**,**/releases/**}",
+        );
+        const paths = new Set<string>();
+        for (const uri of listed) {
+            if (root && (!isLocalFile(uri) || !isUnder(root.fsPath, uri.fsPath))) { continue; }
+            paths.add(uri.fsPath);
+        }
+        return smallestPaths(paths, SuggestionProviders.LINK_FILE_CAP).kept;
     }
 }

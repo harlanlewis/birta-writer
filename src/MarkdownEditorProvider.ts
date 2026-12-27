@@ -334,10 +334,15 @@ export class MarkdownEditorProvider
     // workspace file index with smart link resolution, so a backlink and a
     // click agree about which note a link means.
     private readonly _folderIndex = new FolderIndexer({
-        listNotes: async (root) => (await vscode.workspace.findFiles(
-            new vscode.RelativePattern(root, NOTE_GLOB),
-            noteWalkExclude(vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get<Record<string, unknown>>("exclude")),
-        )).map((u) => u.fsPath),
+        listNotes: async (root) => {
+            const uri = vscode.Uri.file(root);
+            if (vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath !== root) { return []; }
+            const notes = await vscode.workspace.findFiles(
+                new vscode.RelativePattern(uri, NOTE_GLOB),
+                noteWalkExclude(vscode.workspace.getConfiguration("files", uri).get<Record<string, unknown>>("exclude")),
+            );
+            return vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath === root ? notes.map((u) => u.fsPath) : [];
+        },
         readText: async (fsPath) => {
             try {
                 return Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fsPath))).toString("utf8");
@@ -352,7 +357,8 @@ export class MarkdownEditorProvider
                 return null; // unknown, which a view reads as unknown rather than as old
             }
         },
-        fileIndex: async () => (await this._suggestions.getLinkFileIndex()).map((u) => u.fsPath),
+        fileIndex: () => this._suggestions.getLinkFileIndex(),
+        wikiScopeForBuild: () => this._suggestions.wikiScopeForGraph(),
         smartLinks: (root) => readBirtaSetting("smartLinks", vscode.Uri.file(root)),
         yieldToHost: () => new Promise((resolve) => setImmediate(resolve)),
     });
@@ -852,8 +858,11 @@ export class MarkdownEditorProvider
      * the coarse TTL backstop rather than invalidating a 500-file scan on every
      * save of any `.md` in the workspace.
      *
-     * Clearing is O(1) — the slot is rebuilt lazily on the next menu open — so
-     * a noisy workspace costs nothing. The watcher honours `files.watcherExclude`.
+     * Invalidating a link listing does not re-run the search. A later lookup
+     * rebuilds only the listings it needs. The watcher honors `files.watcherExclude`.
+     *
+     * Folder membership invalidates both indexes but does not start a graph
+     * walk. Only a graph request or the existing file watcher starts one.
      *
      * The folder edge index is the one cache an EDIT does reach, since a save
      * can add or remove a link, so it alone listens for changes too. That is
@@ -870,6 +879,10 @@ export class MarkdownEditorProvider
             watcher,
             watcher.onDidCreate(invalidate),
             watcher.onDidDelete(invalidate),
+            vscode.workspace.onDidChangeWorkspaceFolders(({ removed }) => {
+                this._suggestions.invalidateLinkFileIndex();
+                this._folderIndex.workspaceFoldersChanged(removed.map((folder) => folder.uri.fsPath));
+            }),
         );
         this._workspaceWatcher = watcher;
     }
@@ -909,12 +922,9 @@ export class MarkdownEditorProvider
             return;
         }
         const root = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
-        if (!root) {
-            postToWebview(panel.webview, { type: "folderIndex", index: null, self: null });
-            return;
-        }
-        const index = await this._folderIndex.indexFor(root);
-        const self = this._folderIndex.selfIn(root, document.uri.fsPath, index);
+        const index = root ? await this._folderIndex.indexFor(root) : null;
+        if (root !== vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath) { return; }
+        const self = root && index ? this._folderIndex.selfIn(root, document.uri.fsPath, index) : null;
         // The indexer hands back the same object when a rebuild changed
         // nothing, which is what most saves are; that is not worth a send.
         // A page that asks is always answered, since it may be a reloaded page
@@ -2407,7 +2417,8 @@ export class MarkdownEditorProvider
                     return false;
                 }
             },
-            getFileIndex: async () => (await this._suggestions.getLinkFileIndex()).map((u) => u.fsPath),
+            getFileIndex: () => this._suggestions.getLinkFileIndex(),
+            ...(wiki && smartLinks ? this._suggestions.wikiIndexFor(document.uri) : {}),
         };
 
         // A wikilink without smart resolution degrades to a plain path lookup

@@ -251,6 +251,10 @@ const RULES = [
         why: "homedir() expands a leading ~ in the custom CSS and JS setting. A web build keeps the workspace-relative and ${workspaceFolder} forms and the ~ and absolute forms stop resolving, which the function already absorbs by returning undefined.",
     },
     {
+        key: "builtin-import/fs/promises", file: "src/suggestionProviders.ts", verdict: DEGRADES, capability: "links",
+        why: "The owning-folder link index checks that each candidate resolves to a regular file inside that folder, including through directory symlinks. A virtual workspace can use that index only if its provider can enforce the same containment.",
+    },
+    {
         key: "builtin-import/net", verdict: SURVIVES, capability: "unfurl",
         why: "isIP is a pure predicate over a string with no I/O, so a hand-written validator reproduces it exactly. It has to be at least as permissive as Node about what counts as a literal, because anything it fails to recognise falls into the hostname branch, which on the web has no DNS check behind it.",
     },

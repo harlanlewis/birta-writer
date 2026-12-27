@@ -45,6 +45,13 @@ export interface ResolverIo {
     getFileIndex(): Promise<readonly string[]>;
 }
 
+export interface WikiScope {
+    /** Owning folder's list for bare wikilinks; null cancels a stale resolution. */
+    getPreferredWikiIndex?(): Promise<readonly string[] | null>;
+    /** An indexed hit may need a host-side containment check before it can be used. */
+    acceptWikiTarget?(absPath: string): boolean | Promise<boolean>;
+}
+
 export interface ResolveContext {
     docFsPath: string;
     /** workspace folder containing the doc, or null when there is none */
@@ -126,14 +133,12 @@ function commonDirPrefixLen(a: string, b: string): number {
 }
 
 /** Shortest path → closest to the document → stable alpha. */
-function pickBest(matches: string[], docFsPath: string): string {
-    return [...matches].sort((a, b) => {
-        if (a.length !== b.length) return a.length - b.length;
-        const ca = commonDirPrefixLen(a, docFsPath);
-        const cb = commonDirPrefixLen(b, docFsPath);
-        if (ca !== cb) return cb - ca;
-        return a < b ? -1 : a > b ? 1 : 0;
-    })[0];
+function compareMatches(a: string, b: string, docFsPath: string): number {
+    if (a.length !== b.length) return a.length - b.length;
+    const ca = commonDirPrefixLen(a, docFsPath);
+    const cb = commonDirPrefixLen(b, docFsPath);
+    if (ca !== cb) return cb - ca;
+    return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -148,12 +153,8 @@ function matchTail(p: string): string {
 
 /**
  * A file list keyed for the two lookups below, built once per list and kept
- * for as long as the list itself lives. A click hands in a fresh list and pays
- * one pass over it, as a scan would; the folder index resolves thousands of
- * references against ONE list, and without this each new name scanned all of
- * it again. Every key is lowercased, and a key's bucket holds exactly the
- * files the scan would have tested it against, in list order, so what either
- * lookup returns is what the scan returned.
+ * for as long as the list itself lives. A cached listing pays one pass, not
+ * one per link. Every lowercased key holds exactly the files that can match it.
  */
 interface FileKeys {
     /** Lowercased last segment: the only files a path tail can end in. */
@@ -212,7 +213,7 @@ async function resolveViaIndex(
         }
     }
     if (matches.size === 0) return null;
-    return pickBest([...matches], ctx.docFsPath);
+    return [...matches].sort((a, b) => compareMatches(a, b, ctx.docFsPath))[0];
 }
 
 /**
@@ -300,18 +301,17 @@ export async function resolveLinkPath(
 
 /**
  * Resolves a wikilink target (heading already split off). Path-style targets
- * run the smart chain; bare names match by filename across the workspace —
- * case-insensitive, with or without the markdown extension, markdown files
- * preferred, shortest path then closest to the document as tiebreaks. A bare
- * name carrying a Notion export id is retried without it once the name as
- * written has matched nothing.
+ * run the smart chain. For a bare name, a markdown match in the owning
+ * folder wins when the host supplies that scope; otherwise the workspace
+ * lookup prefers markdown, then shorter and closer paths. A Notion export
+ * id is stripped only on a miss in both scopes.
  * Smart mode only; non-smart callers route wikilink targets through
  * resolveLinkPath as plain relative paths.
  */
 export async function resolveWikiTarget(
     target: string,
     ctx: ResolveContext,
-    io: ResolverIo,
+    io: ResolverIo & WikiScope,
 ): Promise<string | null> {
     const trimmed = target.trim();
     if (!trimmed) return null;
@@ -322,25 +322,45 @@ export async function resolveWikiTarget(
         return resolveLinkPath(trimmed, ctx, io);
     }
 
-    // The name as written, then the same name with a Notion export id
-    // stripped. Second, for the same reason the path chain tries it last: a
-    // file the vault literally has always outranks a cleaned-name guess.
+    // A literal name in another folder must still outrank a cleaned-name guess.
     const names = [trimmed];
     const stripped = stripNotionIds(trimmed);
     if (stripped) names.push(stripped);
 
-    const { byName } = fileKeys(await io.getFileIndex());
+    const localFiles = await io.getPreferredWikiIndex?.();
+    if (localFiles === null) { return null; }
+    const preferred = localFiles ? fileKeys(localFiles) : undefined;
+    let workspace: FileKeys | undefined;
     for (const name of names) {
         const lower = name.toLowerCase();
-        const mdMatches: string[] = [];
-        const otherMatches: string[] = [];
-        for (const fsPath of byName.get(lower) ?? []) {
-            const ext = path.extname(path.basename(fsPath).toLowerCase());
-            if (MD_SUFFIXES.includes(ext)) mdMatches.push(fsPath);
-            else otherMatches.push(fsPath);
+        const local = await matchWikiName(preferred?.byName.get(lower), ctx, io, true);
+        if (local !== null) { return local; }
+        workspace ??= fileKeys(await io.getFileIndex());
+        const fallback = await matchWikiName(workspace.byName.get(lower), ctx, io);
+        if (fallback !== null) { return fallback; }
+    }
+    return null;
+}
+
+async function matchWikiName(
+    matches: readonly string[] | undefined,
+    ctx: ResolveContext,
+    scope: WikiScope,
+    markdownOnly = false,
+): Promise<string | null> {
+    if (!matches?.length) { return null; }
+    const mdMatches: string[] = [];
+    const otherMatches: string[] = [];
+    for (const fsPath of matches) {
+        const ext = path.extname(path.basename(fsPath).toLowerCase());
+        if (MD_SUFFIXES.includes(ext)) mdMatches.push(fsPath);
+        else if (!markdownOnly) otherMatches.push(fsPath);
+    }
+    for (const pool of [mdMatches, otherMatches]) {
+        if (pool.length > 1) { pool.sort((a, b) => compareMatches(a, b, ctx.docFsPath)); }
+        for (const file of pool) {
+            if (!scope.acceptWikiTarget || await scope.acceptWikiTarget(file)) { return file; }
         }
-        const pool = mdMatches.length > 0 ? mdMatches : otherMatches;
-        if (pool.length > 0) return pickBest(pool, ctx.docFsPath);
     }
     return null;
 }
