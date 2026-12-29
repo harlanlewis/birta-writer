@@ -322,6 +322,9 @@ export const HOST_PROFILES = {
     // Swift nor an HTML bootstrap can import it. They are not free to drift:
     // shared/__tests__/hostProfile.test.ts parses both and fails.
     mac: ["spellAndGrammar", "imageUpload", "toc", "contentMeasure", "appPreferences", "projectFiles", "folderIndex", "stripTooltip", "fileLauncher", "subjectNames"] as readonly HostCapability[],
+    // A pane in the Herdr desktop app (herdr/src/page.ts, which imports
+    // this list, so there is no copy to drift).
+    herdr: ["toc", "contentMeasure"] as readonly HostCapability[],
 } as const satisfies Record<string, readonly HostCapability[]>;
 
 /**

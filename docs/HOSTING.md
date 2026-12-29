@@ -1,6 +1,6 @@
 # Hosting the editor
 
-What a page has to be for `dist/webview.js` to run in it, and what that page has to answer. This is the contract every surface already meets: the extension's webview page (`src/webviewHtml.ts`), Birta Writer for Mac's page (`mac/Resources/index.html`), and every harness page under `e2e/`. It is written down here because a fourth shape needs it, an application that is not an editor putting the editor in a frame of its own. `e2e/frameHost/` is that shape, built and run: `index.html` there is the application, `editor.html` is the frame page, and `checks.mjs` holds every claim below that a browser can check.
+What a page has to be for `dist/webview.js` to run in it, and what that page has to answer. This is the contract every surface already meets: the extension's webview page (`src/webviewHtml.ts`), Birta Writer for Mac's page (`mac/Resources/index.html`), the Herdr pane's (`herdr/mod/page.html`), and every harness page under `e2e/`. It is written down here because a fourth shape needs it, an application that is not an editor putting the editor in a frame of its own. `e2e/frameHost/` is that shape, built and run: `index.html` there is the application, `editor.html` is the frame page, and `checks.mjs` holds every claim below that a browser can check.
 
 The editor ships one bundle and one composition root. What differs per host is declared, never forked, and `shared/hostProfile.ts` is where a host declares it; AGENTS.md ("Hosts other than VS Code") has the rules. This document is the mechanics.
 

@@ -47,6 +47,8 @@ Birta Writer is a drop-in replacement for any PKM vault (Personal Knowledge Mana
 
 Download Birta Writer for Mac from [birtalabs.com](https://birtalabs.com/download) (Apple silicon, macOS 14 or later), and open a Markdown file or a folder.
 
+For [Herdr](https://herdr.dev), there is [a mod that opens Markdown in a pane](herdr/README.md).
+
 For VS Code, install the extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=BirtaLabs.birta-writer) or from [Open VSX](https://open-vsx.org/extension/BirtaLabs/birta-writer), and open any `.md` or `.markdown` file. The first time, you may need to switch from VS Code's editor to Birta Writer manually. After that, Markdown files open automatically. (You can change this behavior in VS Code Settings).
 
 ### Basic controls

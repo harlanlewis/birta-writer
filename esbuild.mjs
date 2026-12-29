@@ -265,6 +265,32 @@ const webviewBuild = {
 };
 
 /**
+ * The Herdr pane (herdr/): the program that runs in the terminal, with the
+ * script it gives its page, and the page's own script. Written into the mod
+ * folder that scripts/build-herdr-mod.mjs completes.
+ */
+const HERDR_MOD = 'dist-herdr/birta-writer';
+const herdrPaneBuild = {
+    ...commonOptions,
+    entryPoints: { 'birta-pane': 'herdr/src/main.ts', preload: 'herdr/src/preload.ts' },
+    outdir: HERDR_MOD,
+    platform: 'node',
+    target: 'node22',
+    format: 'cjs',
+    external: ['electron'],
+    metafile: withMetafile,
+};
+const herdrPageBuild = {
+    ...commonOptions,
+    entryPoints: { page: 'herdr/src/page.ts' },
+    outdir: HERDR_MOD,
+    platform: 'browser',
+    target: 'es2022',
+    format: 'iife',
+    metafile: withMetafile,
+};
+
+/**
  * Every bundle we ship, as ONE list.
  *
  * The builds, the metafile paths, and the manifest the attribution generator
@@ -275,6 +301,8 @@ const webviewBuild = {
 const BUNDLES = [
     { name: 'extension', config: extensionBuild },
     { name: 'webview', config: webviewBuild },
+    { name: 'herdrPane', config: herdrPaneBuild },
+    { name: 'herdrPage', config: herdrPageBuild },
 ];
 
 copyHarperWasm();

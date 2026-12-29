@@ -7,6 +7,8 @@ src/**
 webview/**
 shared/**
 packages/**
+herdr/**
+dist-herdr/**
 # The pre-commit hook. `core.hooksPath` points a CHECKOUT at this; an installed
 # extension has no git repository and nothing that could run it.
 .githooks/**

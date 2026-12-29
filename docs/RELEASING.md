@@ -34,7 +34,7 @@ The `Release` workflow (`.github/workflows/release.yml`) runs nightly at 04:00 P
 1. If nothing has landed since the last tag, it stops. No empty releases.
 2. It runs `pnpm typecheck && pnpm test`. `vsce package` only runs a build, and the release cron fires on its own schedule whether or not CI for the newest commit has finished, or finished green. The job proves the commit for itself rather than trusting a status lookup that may be pending or absent.
 3. It runs the integration suite (`pnpm test:integration`, under xvfb) twice: once against the `engines.vscode` floor read from `package.json`, once against stable. This is the only place the floor is ever launched (the claim is otherwise unverifiable), and the suite includes opening a real-shaped document (invalid mermaid diagram included) in the real custom editor and failing if the webview stops answering after paint. The first run of this step found two floor-only bugs that had shipped in every prior release.
-4. It rolls both changelogs (see below), writes end-user highlights, packages the `.vsix`, tags the commit, and publishes a GitHub Release with the `.vsix` attached.
+4. It rolls both changelogs (see below), writes end-user highlights, packages the `.vsix` and the Herdr mod (`birta-writer-herdr-<version>.zip`), tags the commit, and publishes a GitHub Release with both attached.
 5. Two further jobs, `publish` and `publish-openvsx`, push that same `.vsix` to the VS Code Marketplace and to Open VSX. They run in parallel and fail independently.
 6. Finally it commits both rolled changelogs back to `main`.
 
@@ -109,7 +109,7 @@ Two questions decide where a change lands. They apply to both the `CHANGELOG.md`
 
 Magnitude and urgency are not extra categories. They are placement. Breaking changes lead and Security follows, because both are read to decide whether to act. The one to four headline new features are lifted into Highlights. Everything else is ordered by significance within its section.
 
-Below all of it, every release body closes with one line linking the [Marketplace](https://marketplace.visualstudio.com/items?itemName=BirtaLabs.birta-writer) and [Open VSX](https://open-vsx.org/extension/BirtaLabs/birta-writer) listings, followed only by the verification footer the release job appends. A GitHub release page offers the `.vsix` asset and nothing else, which is the worst of the three ways to install and the only one the page shows: it does not update itself, so a reader who takes it has silently opted out of every later release. Naming the registries in the body is what puts the maintained paths in front of that reader at all. The line is appended outside the three body paths, so a failed API call cannot lose it, and `shared/__tests__/releaseNotes.test.ts` checks both links land below the last section.
+Below all of it, every release body closes with one line linking the [Marketplace](https://marketplace.visualstudio.com/items?itemName=BirtaLabs.birta-writer) and [Open VSX](https://open-vsx.org/extension/BirtaLabs/birta-writer) listings, followed only by the verification footer the release job appends. For the extension, a GitHub release page offers only the `.vsix` asset, which is the worst of the three ways to install and the only one the page shows: it does not update itself, so a reader who takes it has silently opted out of every later release. Naming the registries in the body is what puts the maintained paths in front of that reader at all. The line is appended outside the three body paths, so a failed API call cannot lose it, and `shared/__tests__/releaseNotes.test.ts` checks both links land below the last section.
 
 The two surfaces express the same taxonomy in their own vocabulary:
 
@@ -288,11 +288,13 @@ Rotating is generating a new token, replacing the secret, and revoking the old o
 
 ## Verifying a release
 
-A source audit tells you what the *source* does. It cannot tell you that the published binary was built from that source. Every release closes that gap with a [Sigstore](https://www.sigstore.dev/)-backed build-provenance attestation, binding the VSIX's digest to this repository, the exact commit, and the workflow run that produced it:
+A source audit tells you what the *source* does. It cannot tell you that the published binary was built from that source. Every release closes that gap with a [Sigstore](https://www.sigstore.dev/)-backed build-provenance attestation, binding each artifact's digest to this repository, the exact commit, and the workflow run that produced it:
 
 ```
 gh attestation verify birta-writer-<version>.vsix --repo harlanlewis/birta-writer
 ```
+
+The Herdr mod's zip is attested and checksummed the same way; it is published nowhere else, and its reader learns of it from the footer and [`herdr/README.md`](../herdr/README.md), because the two changelogs are for the extension and the Mac app.
 
 The Marketplace upload, the Open VSX upload and the GitHub Release asset are the same file. The release job packages once and both publish jobs upload that artifact rather than rebuilding, so one attestation covers all three channels. A `SHA256SUMS.txt` is attached alongside for anyone who just wants to compare two files.
 

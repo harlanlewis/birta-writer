@@ -21,6 +21,7 @@ import { getMarkdown } from "@milkdown/utils";
 import type { EditorView, Node as ProseNode } from "../pm";
 import {
     createEditor,
+    flushOwesEdits,
     flushPendingEdit,
     holdsBodyLine,
     isSettled,
@@ -174,12 +175,16 @@ describe("progressive open", { timeout: budget(60_000) }, () => {
         editor = await createEditor(container, text, (md) => { updates.push(md); });
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "x", bubbles: true }));
         const v = view(editor);
+        expect(flushOwesEdits()).toBe(false);
         // The caret in the opening paragraph, which every append must leave alone.
         const at = 1 + v.state.doc.child(0).nodeSize + "Opening paragraph.".length;
         v.dispatch(v.state.tr.insertText(" edited", at));
         const caret = v.state.selection.from;
         expect(isSettled()).toBe(false);
+        // A flush now leaves the edit out, and says that it does.
+        expect(flushOwesEdits()).toBe(true);
         await settled();
+        expect(flushOwesEdits()).toBe(false);
         expect(v.state.selection.from).toBe(caret);
         for (let i = 0; i < 1000 && updates.length === 0; i++) {
             await new Promise((resolve) => setTimeout(resolve, 5));

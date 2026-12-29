@@ -38,13 +38,14 @@ installCrashReporter();
 // wrong (webview/contentWidth.ts).
 applyBootContentWidth();
 import {
-    createEditor,
+    createEditor, expectDocument,
     getEditorView,
     holdsBodyLine,
     registerSelectionChangeHandler,
     setLogTableSel,
     whenDocumentWhole,
 } from "./editor";
+import { createOpenQueue } from "./openQueue";
 import type { EditorView } from "./pm";
 import { GapCursor, isGapCursorPosition, TextSelection } from "./pm";
 import { t } from "./i18n";
@@ -567,7 +568,10 @@ function renderFatalParseBanner(container: HTMLElement, error: string): void {
     container.appendChild(banner);
 }
 
-async function initEditor(
+const openQueue = createOpenQueue();
+
+/** Open a document, in place of any now open or still opening. */
+function initEditor(
     container: HTMLElement,
     markdown: string,
     format?: DocumentFormat,
@@ -575,9 +579,21 @@ async function initEditor(
     if (format) {
         documentFormat = format;
     }
+    expectDocument(markdown);
+    return openQueue((superseded) => openDocument(container, markdown, superseded));
+}
+
+async function openDocument(
+    container: HTMLElement,
+    markdown: string,
+    superseded: () => boolean,
+): Promise<void> {
     // Resolved before the old editor is torn down, so a failed mdx chunk load
     // cannot leave the pane empty-handed with the previous editor destroyed.
     const formatModule = await resolveFormat(documentFormat);
+    // Creating the editor makes its text the answer to a save, which a newer
+    // document's text already is.
+    if (superseded()) { return; }
     // A frame is for the FIRST open only. A re-init (a revert, the external
     // update's rebuild fallback) replaces a document the user may be typing
     // into, and a frame there would take their focus and replay their keys at
@@ -587,8 +603,9 @@ async function initEditor(
     if (currentEditor) {
         currentEditor.destroy();
         currentEditor = null;
-        container.innerHTML = "";
     }
+    // Not only an editor: a document that could not be read leaves its banner.
+    container.innerHTML = "";
 
     // A large document opens on its first screen and streams the rest in
     // behind the live editor (progressiveOpen.ts, decided inside
@@ -624,6 +641,7 @@ async function initEditor(
             formatModule,
         );
     } catch (e) {
+        if (superseded()) { return; }
         if (documentFormat === "mdx") {
             // MDX parse errors are fatal (a stray `{`, an unclosed tag): this
             // document cannot open WYSIWYG. Show the banner and hand off to

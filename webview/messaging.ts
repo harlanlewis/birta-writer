@@ -64,8 +64,11 @@ export function notifyUpdate(markdown: string): void {
  * Carries the current `baseSyncVersion` for the same stale-guard as `update`,
  * and the next `seq` so a stale in-flight update can't supersede it.
  */
-export function notifyFlushResult(id: string, content: string): void {
-    vscode.postMessage({ type: "flushResult", id, content, baseSyncVersion, seq: ++outSeq });
+export function notifyFlushResult(id: string, content: string, owesEdits = false): void {
+    vscode.postMessage({
+        type: "flushResult", id, content, baseSyncVersion, seq: ++outSeq,
+        ...(owesEdits ? { owesEdits } : {}),
+    });
 }
 
 // TEST-ONLY reply to `__getPerfMarks` (MAR-191): the live webview's `mdw:` marks.

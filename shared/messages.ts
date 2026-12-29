@@ -636,8 +636,11 @@ export type ToExtensionMessage =
     // content. `id` correlates with the request; `content` is display-space
     // markdown; `baseSyncVersion` lets the extension drop a flush that raced an
     // external change (same stale-guard as `update`); `seq` is the shared
-    // monotonic outbound-content counter (see `update`).
-    | { type: "flushResult"; id: string; content: string; baseSyncVersion: number; seq: number }
+    // monotonic outbound-content counter (see `update`). `owesEdits` says the
+    // document is still streaming in and `content` leaves out edits already made
+    // to it: they follow as an `update` once it is whole, so a host about to
+    // close the page asks again until it is absent.
+    | { type: "flushResult"; id: string; content: string; baseSyncVersion: number; seq: number; owesEdits?: true }
     // Selection serialized in the webview (copy-as-HTML / copy-as-Markdown from
     // the right-click menu); the extension writes `data` to the system clipboard.
     | { type: "clipboardWrite"; format: "html" | "markdown"; data: string }

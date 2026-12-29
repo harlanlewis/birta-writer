@@ -146,6 +146,10 @@ jobs:
       - name: Check the third-party attribution appendix is current
         run: node scripts/generate-third-party-notices.mjs --check
 
+      # Here for the same reason: it packs the production build above.
+      - name: Assemble the Herdr mod
+        run: node scripts/build-herdr-mod.mjs
+
   # Same-session launch A/B: builds the PR's merge-base and its head, measures
   # both back-to-back in headless Chromium, and gates on the LAUNCH-TIME delta.
   # This is the deliberate, safe way to run a browser-timing check in CI (the
