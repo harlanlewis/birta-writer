@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Birta Writer</title>
+<link rel="stylesheet" href="dist/hostPalette.css">
+<link rel="stylesheet" href="dist/webview.css">
+<style>
+  html, body { margin: 0; height: 100%; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); }
+  .editor-topbar { min-height: 40px; box-sizing: border-box; }
+  #pane-bar {
+    position: fixed; inset: auto 0 0 0; z-index: 1000;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 8px 12px; border-top: 1px solid var(--vscode-widget-border, currentColor);
+    background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+    color: var(--vscode-editor-foreground); font: 13px/1.4 system-ui, sans-serif;
+  }
+  #pane-bar[hidden] { display: none; }
+  #pane-bar span { flex: 1 1 200px; }
+  #pane-bar button {
+    padding: 4px 10px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 4px;
+    background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); font: inherit;
+  }
+  #pane-bar button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+</style>
+<body class="vscode-light">
+<div class="editor-topbar"></div>
+<div id="editor"></div>
+<div id="pane-bar" role="status" hidden></div>
+<script src="page.js"></script>
+<script type="module" src="dist/webview.js"></script>
+</body>
+</html>

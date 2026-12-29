@@ -32,6 +32,7 @@
  * swallows a later Escape.
  */
 import { t, kbd } from "@/i18n";
+import { commandChord } from "@/commandChords";
 import { ensureShortcutsHelpStyles } from "./styles";
 import { createButton } from "@/ui/dom";
 import { IconKeyboard, IconX } from "@/ui/icons";
@@ -41,6 +42,7 @@ import { claimDock, releaseDock } from "@/ui/dockExclusive";
 import { notifyOpenKeybindings } from "@/messaging";
 import { hostShortcuts } from "../../../shared/hostProfile";
 import { commandAvailable } from "../../../shared/commandAvailability";
+import { FIXED_COMMAND_CHORDS } from "../../../shared/fixedChords";
 
 /**
  * kbd() output post-processing: kbd() upper-cases the final key segment
@@ -67,6 +69,11 @@ function keys(chord: string): string {
         out = out.replace(re, glyph);
     }
     return out;
+}
+
+/** The chord that runs a command the editor binds itself: the host's, where it moved one. */
+function commandKeys(id: keyof typeof FIXED_COMMAND_CHORDS): string {
+    return keys(commandChord(id) ?? "");
 }
 
 /**
@@ -299,16 +306,16 @@ function buildPanel(): HTMLDivElement {
     addRow([["Tab", keys("Shift-Tab")]], t("Indent / outdent a list item; next / previous table cell"));
 
     addSection(t("Formatting & history"));
-    addRow([[keys("Mod-b")]], t("Bold"));
-    addRow([[keys("Mod-i")]], t("Italic"));
-    addRow([[keys("Mod-e")]], t("Inline Code"));
+    addRow([[commandKeys("toggleBold")]], t("Bold"));
+    addRow([[commandKeys("toggleItalic")]], t("Italic"));
+    addRow([[commandKeys("toggleInlineCode")]], t("Inline Code"));
     // The one row in this section a publishing target can withdraw. Every
     // other chord here writes CommonMark, which no target takes away; this one
     // is bound by the same keymap and gated by the same predicate
     // (webview/plugins/formatKeymap.ts), so printing it unconditionally would
     // name a key that no longer does anything.
     if (commandAvailable("toggleStrikethrough")) {
-        addRow([[keys("Mod-Shift-x")]], t("Strikethrough"));
+        addRow([[commandKeys("toggleStrikethrough")]], t("Strikethrough"));
     }
     addRow([[keys("Mod-z")]], t("Undo"));
     // Redo's two chords are independent alternatives, so they are separate
@@ -336,7 +343,9 @@ function buildPanel(): HTMLDivElement {
     // the host binds to something that is not an editor command (a window
     // gesture, a native panel), so there is nothing for a target to withdraw.
     const printableShortcuts = hostShortcuts().filter(
-        (shortcut) => shortcut.command === undefined || commandAvailable(shortcut.command),
+        // A command the rows above already print, with the host's chord for it, is not printed twice.
+        (shortcut) => shortcut.command === undefined
+            || (commandAvailable(shortcut.command) && !(shortcut.command in FIXED_COMMAND_CHORDS)),
     );
     let openSection: string | null = null;
     for (const shortcut of printableShortcuts) {

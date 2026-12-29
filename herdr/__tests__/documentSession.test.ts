@@ -1,0 +1,206 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ToWebviewMessage } from "../../shared/messages";
+import type { DiskRead } from "../src/documentFile";
+import { AUTOSAVE_MS, DocumentSession, type SessionStatus } from "../src/documentSession";
+
+/** A page that answers a flush with what it holds, as the real editor does. */
+function setup(initial: string, options: { draft?: string; writable?: boolean; answersFlush?: boolean } = {}) {
+    let disk: DiskRead = { kind: "text", text: initial };
+    let draft: string | null = options.draft ?? null;
+    let seq = 0;
+    let version = 0;
+    let body = "";
+    const writes: string[] = [];
+    const posted: ToWebviewMessage[] = [];
+    const statuses: SessionStatus[] = [];
+    let failWrite = false;
+    const session: DocumentSession = new DocumentSession({
+        file: {
+            read: () => disk,
+            write: (text) => {
+                if (failWrite) { throw new Error("disk full"); }
+                writes.push(text);
+                disk = { kind: "text", text };
+            },
+            writable: () => options.writable ?? true,
+        },
+        draft: { load: () => draft, save: (t) => { draft = t; }, clear: () => { draft = null; } },
+        flushTimeoutMs: 50,
+        onStatus: (s) => statuses.push(s),
+        post: (m) => {
+            posted.push(m);
+            if (m.type === "init" || m.type === "externalUpdate") { body = m.content; version = m.syncVersion; }
+            if (m.type === "flushSave" && options.answersFlush !== false) {
+                session.receive({ type: "flushResult", id: m.id, content: body, baseSyncVersion: version, seq: ++seq });
+            }
+        },
+    }, initial);
+    session.receive({ type: "ready" });
+    return {
+        session, writes, posted, statuses,
+        body: () => body,
+        draft: () => draft,
+        /** Typed and posted. */
+        type: (text: string) => {
+            body = text;
+            session.receive({ type: "update", content: text, baseSyncVersion: version, seq: ++seq });
+        },
+        /** Typed, and still inside the page's own throttle. */
+        typeUnposted: (text: string) => { body = text; },
+        staleUpdate: (text: string, base: number) => session.receive({ type: "update", content: text, baseSyncVersion: base, seq: ++seq }),
+        setDisk: (d: DiskRead | string) => { disk = typeof d === "string" ? { kind: "text", text: d } : d; },
+        failWrites: (v: boolean) => { failWrite = v; },
+    };
+}
+
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+describe("DocumentSession", () => {
+    it("writes nothing when nothing was edited", async () => {
+        const t = setup("# A\n");
+        await t.session.save();
+        await t.session.diskChanged();
+        await t.session.close();
+        expect(t.writes).toEqual([]);
+    });
+
+    it("saves after a pause in typing and keeps the frontmatter", async () => {
+        const t = setup("---\ntitle: A\n---\n\nold\n");
+        t.type(t.body().replace("old", "new"));
+        expect(t.writes).toEqual([]);
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.writes).toEqual(["---\ntitle: A\n---\n\nnew\n"]);
+    });
+
+    it("saves a keystroke the page had not posted when the pane closes", async () => {
+        const t = setup("a\n");
+        t.typeUnposted("ab\n");
+        await t.session.close();
+        expect(t.writes).toEqual(["ab\n"]);
+        expect(t.draft()).toBeNull();
+    });
+
+    it("saves what it holds when the page never answers a flush", async () => {
+        const t = setup("---\ntitle: A\n---\n\na\n", { answersFlush: false });
+        t.type(t.body().replace("a", "ab"));
+        const closing = t.session.close();
+        await vi.advanceTimersByTimeAsync(100);
+        await closing;
+        expect(t.writes).toEqual(["---\ntitle: A\n---\n\nab\n"]);
+    });
+
+    it("shows an outside change when there is nothing to lose", async () => {
+        const t = setup("a\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        expect(t.body()).toBe("agent\n");
+        expect(t.writes).toEqual([]);
+    });
+
+    it("drops an update made against the text an outside change replaced", async () => {
+        const t = setup("a\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        t.staleUpdate("a typed\n", 0);
+        // Asked at once: the flush before a save would hide a wrong answer.
+        expect(t.session.editorText).toBe("agent\n");
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.writes).toEqual([]);
+        expect(t.body()).toBe("agent\n");
+    });
+
+    it("counts an unposted keystroke as an edit when the file changes", async () => {
+        const t = setup("a\n");
+        t.typeUnposted("ab\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        expect(t.session.current.kind).toBe("conflict");
+        expect(t.body()).toBe("ab\n");
+        expect(t.draft()).toBe("ab\n");
+    });
+
+    it("finds an outside change at save time, with no change event", async () => {
+        const t = setup("a\n");
+        t.type("ab\n");
+        t.setDisk("agent\n");
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.writes).toEqual([]);
+        expect(t.session.current.kind).toBe("conflict");
+    });
+
+    it("writes nothing during a conflict, and either answer ends it", async () => {
+        for (const answer of ["keep", "reload"] as const) {
+            const t = setup("a\n");
+            t.type("ab\n");
+            t.setDisk("agent\n");
+            await t.session.diskChanged();
+            t.type("abc\n");
+            await t.session.save();
+            expect(t.writes).toEqual([]);
+            await t.session.resolve(answer);
+            expect(t.session.current.kind).toBe("ok");
+            expect(t.writes).toEqual(answer === "keep" ? ["abc\n"] : []);
+            expect(t.body()).toBe(answer === "keep" ? "abc\n" : "agent\n");
+            expect(t.draft()).toBeNull();
+        }
+    });
+
+    it("asks again when the file moved after the reader was shown the conflict", async () => {
+        const t = setup("a\n");
+        t.type("ab\n");
+        t.setDisk("agent 1\n");
+        await t.session.diskChanged();
+        t.setDisk("agent 2\n");
+        await t.session.resolve("keep");
+        expect(t.writes).toEqual([]);
+        expect(t.session.current.kind).toBe("conflict");
+        expect(t.session.diskText).toBe("agent 2\n");
+    });
+
+    it("does not recreate a deleted file, and saves once it is back", async () => {
+        const t = setup("a\n");
+        t.type("ab\n");
+        t.setDisk({ kind: "missing" });
+        await t.session.save();
+        expect(t.writes).toEqual([]);
+        expect(t.session.current.kind).toBe("missing");
+        expect(t.draft()).toBe("ab\n");
+        t.setDisk("a\n");
+        await t.session.diskChanged();
+        await t.session.save();
+        expect(t.writes).toEqual(["ab\n"]);
+        expect(t.session.current.kind).toBe("ok");
+    });
+
+    it("keeps a draft when a write fails, and retries on the next save", async () => {
+        const t = setup("a\n");
+        t.failWrites(true);
+        t.type("ab\n");
+        await t.session.save();
+        expect(t.session.current).toEqual({ kind: "failed", reason: "disk full" });
+        expect(t.draft()).toBe("ab\n");
+        t.failWrites(false);
+        await t.session.save();
+        expect(t.writes).toEqual(["ab\n"]);
+        expect(t.draft()).toBeNull();
+    });
+
+    it("offers a leftover draft as a conflict rather than writing it", async () => {
+        const t = setup("a\n", { draft: "a draft\n" });
+        expect(t.body()).toBe("a draft\n");
+        expect(t.session.current.kind).toBe("conflict");
+        await t.session.save();
+        expect(t.writes).toEqual([]);
+        await t.session.resolve("keep");
+        expect(t.writes).toEqual(["a draft\n"]);
+    });
+
+    it("never writes a read-only document", async () => {
+        const t = setup("a\n", { writable: false });
+        t.type("ab\n");
+        await t.session.close();
+        expect(t.writes).toEqual([]);
+        expect(t.draft()).toBeNull();
+    });
+});

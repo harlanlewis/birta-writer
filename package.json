@@ -2797,6 +2797,7 @@
     "scripts": {
         "vscode:prepublish": "node esbuild.mjs --production",
         "build": "node esbuild.mjs",
+        "build:herdr": "node esbuild.mjs --production && node scripts/build-herdr-mod.mjs",
         "watch": "node esbuild.mjs --watch",
         "package": "node -e \"require('node:fs').mkdirSync('releases',{recursive:true})\" && vsce package --no-dependencies --out releases/ --baseContentUrl https://github.com/harlanlewis/birta-writer/blob/main --baseImagesUrl https://github.com/harlanlewis/birta-writer/raw/main && node scripts/check-vsix.mjs",
         "install:local": "node scripts/install-local.mjs",

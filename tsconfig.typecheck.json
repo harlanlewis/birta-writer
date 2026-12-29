@@ -3,5 +3,5 @@
 // their mock typing is looser than the app code and vitest runs them anyway.
 {
   "extends": "./tsconfig.json",
-  "exclude": ["node_modules", "dist", "webview", "**/__tests__/**", "__mocks__"]
+  "exclude": ["node_modules", "dist", "webview", "herdr/src/page.ts", "**/__tests__/**", "__mocks__"]
 }

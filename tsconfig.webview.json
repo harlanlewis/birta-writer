@@ -13,6 +13,6 @@
     "sourceMap": true,
     "noEmit": true
   },
-  "include": ["webview/**/*.ts", "shared/**/*.ts", "packages/*/src/**/*.ts"],
+  "include": ["herdr/src/page.ts", "webview/**/*.ts", "shared/**/*.ts", "packages/*/src/**/*.ts"],
   "exclude": ["node_modules", "dist", "src"]
 }

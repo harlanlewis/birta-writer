@@ -1,0 +1,295 @@
+/**
+ * One open document: the editor page on one side, the file on the other.
+ *
+ * Holds the three promises of `docs/PERSISTENCE.md`. A write follows an edit
+ * and never a poll; a file and an editor that have both changed are never
+ * merged or overwritten without an answer from the reader; and every write is
+ * made against the bytes this session last read or wrote.
+ *
+ * An agent rewriting the open file is the ordinary case here, so the disk is
+ * asked immediately before every write as well as on every change event, and
+ * the page is asked for its freshest bytes before a disk change is judged:
+ * a keystroke the page has not posted yet is still an edit.
+ */
+import type { ToExtensionMessage, ToWebviewMessage } from "../../shared/messages";
+import { extractFrontmatter } from "../../shared/contentTransform";
+import { SaveFlushController } from "../../shared/saveFlushController";
+import type { DocumentFile } from "./documentFile";
+
+/** A pause in typing before the file is written. */
+export const AUTOSAVE_MS = 500;
+
+export type SessionStatus =
+    | { kind: "ok" }
+    /** The file and the editor have both changed; nothing is written until the reader picks. */
+    | { kind: "conflict" }
+    /** The file is gone. Edits are kept as a draft, and the path is not recreated. */
+    | { kind: "missing" }
+    | { kind: "failed"; reason: string };
+
+/** Unsaved text kept outside the file, for a pane that closes before it can be written. */
+export interface DraftStore {
+    load(): string | null;
+    save(text: string): void;
+    clear(): void;
+}
+
+export interface SessionHost {
+    file: DocumentFile;
+    draft: DraftStore;
+    post(message: ToWebviewMessage): void;
+    onStatus(status: SessionStatus): void;
+    flushTimeoutMs?: number;
+}
+
+const KEY = "document";
+
+export class DocumentSession {
+    private readonly flushes: SaveFlushController<string>;
+    /** The text last read from the file or written to it: what a write is made against. */
+    private base: string;
+    /** The document as the editor holds it, frontmatter included. */
+    private text: string;
+    private frontmatter: string;
+    private timer: ReturnType<typeof setTimeout> | undefined;
+    private status: SessionStatus = { kind: "ok" };
+    /** What the file held when the reader was last told about it. */
+    private seen: string | null = null;
+    private pageReady = false;
+    private work: Promise<void> = Promise.resolve();
+    readonly readOnly: boolean;
+
+    constructor(private readonly host: SessionHost, initial: string) {
+        this.flushes = new SaveFlushController(host.flushTimeoutMs);
+        this.base = initial;
+        this.text = initial;
+        this.readOnly = !host.file.writable();
+        const draft = this.readOnly ? null : host.draft.load();
+        if (draft !== null && draft !== initial) {
+            // Text from a pane that closed before it could be written. It is an
+            // edit nobody has reconciled with this file, so it is a conflict
+            // rather than something to write back.
+            this.text = draft;
+            this.seen = initial;
+            this.status = { kind: "conflict" };
+        } else if (draft !== null) {
+            host.draft.clear();
+        }
+        this.frontmatter = extractFrontmatter(this.text).frontmatter;
+    }
+
+    get current(): SessionStatus { return this.status; }
+    get editorText(): string { return this.text; }
+    get diskText(): string { return this.seen ?? this.base; }
+    get dirty(): boolean { return this.text !== this.base; }
+
+    /** Take a message from the page. False when it is not this session's to answer. */
+    receive(message: ToExtensionMessage, reveal?: { line: number; column?: number }): boolean {
+        switch (message.type) {
+            case "ready": {
+                this.flushes.resetWebviewBaseline(KEY);
+                this.pageReady = true;
+                const { frontmatter, body } = extractFrontmatter(this.text);
+                this.host.post({
+                    type: "init", content: body, frontmatter,
+                    lineOffset: lineBreaks(frontmatter),
+                    syncVersion: this.flushes.currentVersion(KEY),
+                    ...(reveal ? { scrollToLine: reveal.line, scrollToColumn: reveal.column } : {}),
+                });
+                this.announce();
+                return true;
+            }
+            case "update":
+                if (!this.flushes.isAdmissibleBase(KEY, message.baseSyncVersion)) {
+                    this.pushDocument();
+                } else if (this.flushes.claimSeq(KEY, message.seq)) {
+                    this.adopt(this.frontmatter + message.content);
+                }
+                return true;
+            case "frontmatterUpdate":
+                if (this.flushes.isAdmissibleBase(KEY, message.baseSyncVersion)) {
+                    const { body } = extractFrontmatter(this.text);
+                    this.frontmatter = message.frontmatter;
+                    this.adopt(message.frontmatter + body);
+                } else {
+                    this.pushDocument();
+                }
+                return true;
+            case "flushResult":
+                if (!this.flushes.resolveFlush(message.id, message)) {
+                    this.host.post({ type: "flushAck", id: message.id, applied: false });
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Write now, with whatever the page holds this instant. */
+    save(): Promise<void> {
+        return this.queue(async () => {
+            await this.pullFromPage();
+            this.write();
+        });
+    }
+
+    /** The file may have changed. Safe to call for any reason, including our own write. */
+    diskChanged(): Promise<void> {
+        return this.queue(async () => {
+            const disk = this.host.file.read();
+            if (disk.kind === "text" && disk.text === this.base && this.status.kind !== "missing") { return; }
+            await this.pullFromPage();
+            this.reconcile();
+        });
+    }
+
+    /** The reader's answer to a conflict. */
+    resolve(answer: "reload" | "keep"): Promise<void> {
+        return this.queue(async () => {
+            if (this.status.kind !== "conflict") { return; }
+            await this.pullFromPage();
+            const disk = this.host.file.read();
+            if (disk.kind !== "text") { this.reconcile(); return; }
+            if (answer === "reload") {
+                this.takeDisk(disk.text);
+                return;
+            }
+            // The answer was given about the text the reader was shown. If the
+            // file has moved again since, it is a new question.
+            if (this.seen !== null && disk.text !== this.seen) {
+                this.seen = disk.text;
+                this.announce();
+                return;
+            }
+            this.base = disk.text;
+            this.seen = null;
+            this.setStatus({ kind: "ok" });
+            this.write();
+        });
+    }
+
+    /** Save what can be saved and keep the rest as a draft. The pane is going away. */
+    async close(): Promise<void> {
+        await this.save();
+        clearTimeout(this.timer);
+        if (this.dirty) { this.host.draft.save(this.text); }
+        this.flushes.failFlushes(KEY);
+    }
+
+    // ── internals ──────────────────────────────────────────────────────────
+
+    /** One operation at a time: each reads the disk and then acts on what it read. */
+    private queue(run: () => Promise<void>): Promise<void> {
+        const next = this.work.then(run);
+        this.work = next.catch(() => undefined);
+        return next;
+    }
+
+    private async pullFromPage(): Promise<void> {
+        if (!this.pageReady || this.readOnly) { return; }
+        const [content] = await this.flushes.flushPendingEdit(
+            KEY,
+            (id) => this.host.post({ type: "flushSave", id }),
+            (body) => Promise.resolve([body]),
+            (id, applied) => this.host.post({ type: "flushAck", id, applied }),
+        );
+        if (content !== undefined) { this.adopt(this.frontmatter + content, false); }
+    }
+
+    private adopt(text: string, schedule = true): void {
+        if (this.readOnly) { return; }
+        this.text = text;
+        if (this.status.kind !== "ok") {
+            // Nothing may be written, so the draft is the only copy.
+            if (this.dirty) { this.host.draft.save(text); }
+            return;
+        }
+        if (!schedule || !this.dirty) { return; }
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => { void this.save(); }, AUTOSAVE_MS);
+    }
+
+    private write(): void {
+        clearTimeout(this.timer);
+        if (this.readOnly || !this.dirty) { return; }
+        if (!this.reconcile() || !this.dirty) { return; }
+        try {
+            this.host.file.write(this.text);
+        } catch (err) {
+            this.host.draft.save(this.text);
+            this.setStatus({ kind: "failed", reason: err instanceof Error ? err.message : String(err) });
+            return;
+        }
+        this.base = this.text;
+        this.host.draft.clear();
+        this.setStatus({ kind: "ok" });
+    }
+
+    /** Judge the file against what we last knew. True when the editor's text may be written. */
+    private reconcile(): boolean {
+        const disk = this.host.file.read();
+        if (disk.kind !== "text") {
+            // Unedited text too: with the file gone, this is the only copy.
+            if (!this.readOnly) { this.host.draft.save(this.text); }
+            this.setStatus(disk.kind === "missing" ? { kind: "missing" } : { kind: "failed", reason: disk.reason });
+            return false;
+        }
+        if (disk.text === this.text) {
+            this.base = disk.text;
+            this.seen = null;
+            this.host.draft.clear();
+            this.setStatus({ kind: "ok" });
+            return true;
+        }
+        if (this.status.kind !== "conflict" && disk.text === this.base) {
+            // The file is as we left it: back after a delete, or writable again.
+            this.setStatus({ kind: "ok" });
+            return true;
+        }
+        if (!this.dirty) {
+            this.takeDisk(disk.text);
+            return true;
+        }
+        this.seen = disk.text;
+        this.host.draft.save(this.text);
+        this.setStatus({ kind: "conflict" });
+        return false;
+    }
+
+    private takeDisk(text: string): void {
+        clearTimeout(this.timer);
+        this.base = text;
+        this.text = text;
+        this.seen = null;
+        this.frontmatter = extractFrontmatter(text).frontmatter;
+        this.host.draft.clear();
+        // Synchronously, so an update already in flight reads as stale.
+        this.flushes.bumpVersion(KEY);
+        this.pushDocument();
+        this.setStatus({ kind: "ok" });
+    }
+
+    private pushDocument(): void {
+        const { frontmatter, body } = extractFrontmatter(this.text);
+        this.host.post({
+            type: "externalUpdate", content: body, frontmatter,
+            lineOffset: lineBreaks(frontmatter),
+            syncVersion: this.flushes.currentVersion(KEY),
+        });
+    }
+
+    private setStatus(status: SessionStatus): void {
+        const same = JSON.stringify(status) === JSON.stringify(this.status);
+        this.status = status;
+        if (!same) { this.announce(); }
+    }
+
+    private announce(): void {
+        this.host.post({ type: "syncConflict", state: this.status.kind === "conflict" ? "conflict" : "none" });
+        this.host.onStatus(this.status);
+    }
+}
+
+function lineBreaks(text: string): number {
+    return text.split("\n").length - 1;
+}
