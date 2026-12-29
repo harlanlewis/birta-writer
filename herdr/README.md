@@ -14,21 +14,40 @@ unzip birta-writer-herdr-*.zip -d ~/.config/herdr-app/mods
 
 The first document you open asks before it downloads anything. The pane draws with a small browser engine, [pixel](https://github.com/zenbu-labs/terminal-browser), which comes from `registry.npmjs.org` and `github.com` and takes a few hundred megabytes of disk. Both downloads are checked against hashes that ship with the mod (`runtime/`). It goes in `~/.local/share/birta-writer-herdr`.
 
-To remove the mod, delete `~/.config/herdr-app/mods/birta-writer`, `~/.local/share/birta-writer-herdr` and `~/.local/state/birta-writer-herdr`. The browser engine's download is also kept in `~/.cache/pixel`, which other programs that use pixel share.
+Herdr runs on each computer separately, so install the mod on every one where you want it.
+
+### Update it
+
+It does not update itself. Close the documents you have open in it, then replace the folder with the new release's:
+
+```bash
+rm -r ~/.config/herdr-app/mods/birta-writer
+unzip birta-writer-herdr-*.zip -d ~/.config/herdr-app/mods
+```
+
+Your settings and drafts are kept elsewhere and stay. A release that needs a newer browser engine asks before downloading it.
+
+### Remove it
+
+Delete `~/.config/herdr-app/mods/birta-writer`, `~/.local/share/birta-writer-herdr` and `~/.local/state/birta-writer-herdr`. The browser engine's download is also kept in `~/.cache/pixel`, which other programs that use pixel share.
 
 ## Open a document
 
-- Cmd-click a Markdown path in a terminal (Ctrl-click on Linux). Herdr runs link handlers only in a layout of your own, so if nothing happens, make a copy of the layout you use and switch to it.
+- Cmd-click a Markdown path in a terminal (Ctrl-click on Linux). The path needs a folder in it, `docs/notes.md` or `./notes.md`, because Herdr does not make a bare file name a link. Herdr runs link handlers only in a layout of your own, and adds this one to it, so if nothing happens, make a copy of the layout you use and switch to it.
 - Choose "Open in Birta Writer" in the command palette.
 - Run `node ~/.config/herdr-app/mods/birta-writer/birta-pane.js notes.md` in any pane. `notes.md:40` opens at line 40.
 
 A document opens beside the pane you came from, and the next one you open from the same tab replaces it there. A document that is already open anywhere is brought to the front instead of opened twice.
+
+The file has to be on the computer Herdr runs on. A path clicked in a terminal on another machine is not opened, and a message says so.
 
 ## What it does with your file
 
 It saves half a second after you stop typing, when the pane loses focus, on Cmd+S or Ctrl+S, and when the pane closes. It writes only what you changed, and a file you only read is never written.
 
 When something else changes the file, an agent for instance, the pane follows. If you had unsaved changes as well, nothing is saved until you choose between them: Reload from Disk, Keep My Changes, or Compare, which shows the difference in a pane below. Your version is also kept in `~/.local/state/birta-writer-herdr/drafts` until you do. Close the pane without choosing, and the next open asks again.
+
+If a save fails, a bar above the document says why and whether a draft was kept. When neither the file nor a draft could be written, the pane stays on that document, because it holds the only copy.
 
 Images stored with the document are shown. Images on the web are not, because the pane makes no requests of its own.
 
@@ -46,6 +65,9 @@ node birta-pane.js --open [--place beside|tab|overlay] [--pane <pane id>] [--tab
 
 `--place` is `beside` when left out. `--pane` is the pane to open beside, and `--tab` lets that tab reuse the pane it already has. It exits 0 once the document is showing or on its way. Otherwise it exits 1 with the reason on standard error.
 
-## Build it
+## Work on it
 
-`pnpm build:herdr` writes the mod to `dist-herdr/birta-writer`. `src/holder.ts` explains why the editor runs in a session of its own, and `src/keys.ts` how the shortcuts are worked out.
+`pnpm build:herdr` writes the mod to `dist-herdr/birta-writer`, and `pnpm exec vitest run herdr` runs its tests. What it owes a reader's file is the Herdr column of [`docs/PERSISTENCE.md`](../docs/PERSISTENCE.md); read that before changing `src/documentSession.ts`.
+
+To try a build, copy that folder into the `mods` folder of a second Herdr, not the one you work in: set `HERDR_APP_HOME` to a new folder and `HC_SESSION` to a new name, and run the program inside the app (`Herdr.app/Contents/MacOS/Herdr` on macOS) with them. Keep both set for every command you run against it, because `herdr-app` without them talks to your own window.
+ `src/holder.ts` explains why the editor runs in a session of its own, and `src/keys.ts` how the shortcuts are worked out.
