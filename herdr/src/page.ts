@@ -1,6 +1,6 @@
 /**
  * The page's own script, run before the editor's bundle: the boot settings,
- * the message bridge, the terminal's light or dark, and the bar above the
+ * the message bridge, the terminal's light or dark, and the bar under the
  * document. `docs/HOSTING.md` is the contract it fills.
  */
 import { HOST_PROFILES, type HostProfile } from "../../shared/hostProfile";

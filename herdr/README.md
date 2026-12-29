@@ -47,7 +47,7 @@ It saves half a second after you stop typing, when the pane loses focus, on Cmd+
 
 When something else changes the file, an agent for instance, the pane follows. If you had unsaved changes as well, nothing is saved until you choose between them: Reload from Disk, Keep My Changes, or Compare, which shows the difference in a pane below. Your version is also kept in `~/.local/state/birta-writer-herdr/drafts` until you do. Close the pane without choosing, and the next open asks again.
 
-If a save fails, a bar above the document says why and whether a draft was kept. When neither the file nor a draft could be written, the pane stays on that document, because it holds the only copy.
+If a save fails, a bar under the document says why and whether a draft was kept. When neither the file nor a draft could be written, the pane stays on that document, because it holds the only copy.
 
 Images stored with the document are shown. Images on the web are not, because the pane makes no requests of its own.
 
@@ -60,7 +60,7 @@ The editor's own shortcuts work; the gear menu lists them. What you set in that 
 Check that `mods/birta-writer/birta-pane.js` exists, then run it:
 
 ```bash
-node birta-pane.js --open [--place beside|tab|overlay] [--pane <pane id>] [--tab <tab id>] [--line <n>] [--heading <slug>] -- <file>
+node birta-pane.js --open [--place beside|tab] [--pane <pane id>] [--tab <tab id>] [--line <n>] [--heading <slug>] -- <file>
 ```
 
 `--place` is `beside` when left out. `--pane` is the pane to open beside, and `--tab` lets that tab reuse the pane it already has. It exits 0 once the document is showing or on its way. Otherwise it exits 1 with the reason on standard error.
@@ -70,4 +70,5 @@ node birta-pane.js --open [--place beside|tab|overlay] [--pane <pane id>] [--tab
 `pnpm build:herdr` writes the mod to `dist-herdr/birta-writer`, and `pnpm exec vitest run herdr` runs its tests. What it owes a reader's file is the Herdr column of [`docs/PERSISTENCE.md`](../docs/PERSISTENCE.md); read that before changing `src/documentSession.ts`.
 
 To try a build, copy that folder into the `mods` folder of a second Herdr, not the one you work in: set `HERDR_APP_HOME` to a new folder and `HC_SESSION` to a new name, and run the program inside the app (`Herdr.app/Contents/MacOS/Herdr` on macOS) with them. Keep both set for every command you run against it, because `herdr-app` without them talks to your own window.
- `src/holder.ts` explains why the editor runs in a session of its own, and `src/keys.ts` how the shortcuts are worked out.
+
+`src/holder.ts` explains why the editor runs in a session of its own, and `src/keys.ts` how the shortcuts are worked out.

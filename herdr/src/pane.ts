@@ -38,13 +38,15 @@ export interface PaneOptions {
     /** The process the terminal runs (holder.ts), and the program it was started as. */
     launcher: { pid: number; command: string[]; cwd: string };
     log(line: string): void;
+    /** How long a page may take to answer (documentSession.ts decides when left out). */
+    flushTimeoutMs?: number;
 }
 
 /** A document and the page that shows it. The two live and die together, so nothing one page says can reach another's file. */
 interface OpenDocument {
     /** Null until it is this document's turn: a page says it is ready once, and has to be heard. */
     page: RendererPage | null;
-    /** When the reader was told it could not be left with everything saved. */
+    /** When the reader was first told its page is not answering, until it does. */
     refusedAt?: number;
     file: string;
     root: string;
@@ -179,6 +181,7 @@ export class Pane {
             draft: draftStore(this.options.stateDir, file),
             post: (message) => this.post(open, message),
             onStatus: () => this.showStatus(),
+            flushTimeoutMs: this.options.flushTimeoutMs,
         }, read.text);
         const boot: Boot = {
             isMac: process.platform === "darwin", theme: themeOf(this.root.info.colors), readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
@@ -229,7 +232,7 @@ export class Pane {
             // A page that has crashed never will, so asking again, having been
             // told, is enough to leave it. A click made while waiting is not.
             if (!this.closing && !(leaving.refusedAt && leaving.refusedAt < asked)) {
-                leaving.refusedAt = Date.now();
+                leaving.refusedAt ??= Date.now();
                 throw new CannotOpen(`${path.basename(leaving.file)} is not answering, so its latest changes may not be saved. Open the other document again to leave without them.`);
             }
         }
@@ -259,6 +262,7 @@ export class Pane {
 
     private receive(open: OpenDocument, json: string): void {
         const message = JSON.parse(json) as ToExtensionMessage | FromPage;
+        if (message.type === "flushResult") { delete open.refusedAt; }
         if (message.type === "paneAction") { void this.act(message.id); return; }
         if (message.type === "ready") {
             open.session.receive(message, open.reveal !== undefined ? { line: open.reveal } : { line: 1 });
@@ -385,7 +389,8 @@ export class Pane {
         const open = this.document;
         if (!open) { return; }
         const status = open.session.current;
-        this.root.setTitle(`${path.basename(open.file)}${MARKS[status.kind]}`);
+        // In the title too, which a page that has stopped answering cannot fail to draw.
+        this.root.setTitle(`${path.basename(open.file)}${open.refusedAt ? " (not answering)" : MARKS[status.kind]}`);
         this.post(open, { type: "paneBar", bar: this.bar(status, open.session.readOnly, open.session.hasDraft) });
     }
 

@@ -27,7 +27,7 @@ afterEach(() => {
 const put = (name: string, text: string): string => { fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
 
 /** A page that holds text and answers a flush, over the calls a pane makes of the renderer. */
-async function openPane(file: string, beforeReady = (): void => undefined) {
+async function openPane(file: string, beforeReady = (): void => undefined, flushTimeoutMs?: number) {
     const posted: Posted[] = [];
     const loaded: string[] = [];
     let body = "", version = 0, seq = 0, title = "";
@@ -76,7 +76,7 @@ async function openPane(file: string, beforeReady = (): void => undefined) {
         },
         show: () => undefined,
     };
-    const started = await Pane.start({
+    const started = await Pane.start({ flushTimeoutMs,
         renderer, modDir: dir, stateDir: path.join(dir, "s"), keys: new PaneKeys([], new Set(["cmd+b", "cmd+c"]), true),
         launcher: { pid: 1, command: [], cwd: dir }, log: () => undefined,
     }, { file });
@@ -213,6 +213,24 @@ describe("a pane", () => {
         fs.chmodSync(file, 0o644);
         await p.pane.close();
         expect(fs.readFileSync(file, "utf8")).toBe("only here\n");
+    });
+
+    it("can be left, by asking again once told, when its page has stopped answering", async () => {
+        const file = put("a.md", "a\n"); put("b.md", "b\n");
+        const p = await openPane(file, undefined, 100);
+        const shown = (): unknown[] => p.posted.filter((m) => m.type === "init").map((m) => m.content);
+        p.slowDown(60_000);
+        // Twice before anything could be said: neither is an answer to it.
+        p.send({ type: "openFile", path: "b.md" });
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.bar()?.text).toContain("not answering"));
+        expect(p.title()).toBe("a.md (not answering)");
+        await new Promise((resolve) => { setTimeout(resolve, 300); });
+        expect(shown()).toEqual(["a\n"]);
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(shown()).toEqual(["a\n", "b\n"]));
+        p.slowDown(0);
+        await p.pane.close();
     });
 
     it("shows the next document however long the last one took to save", async () => {

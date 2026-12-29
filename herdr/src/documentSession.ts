@@ -274,11 +274,11 @@ export class DocumentSession {
      * changed, and the reader is asked with their own text back on screen.
      */
     private typedOverReplaced(version: number, edited: (was: { frontmatter: string; body: string }) => string): void {
-        if (this.replaced?.version !== version) { return; }
+        if (this.readOnly || this.replaced?.version !== version) { return; }
         const was = this.replaced.text;
-        const text = edited(extractFrontmatter(was));
-        // The page may have sent several before it heard, each with all of the last.
+        // The page may have sent several before it heard, one for the body and one for the frontmatter among them.
         const more = this.status.kind === "conflict" && this.base === was;
+        const text = edited(extractFrontmatter(more ? this.text : was));
         if (!more) {
             if (text === was || text === this.base || this.dirty || this.status.kind !== "ok") { return; }
             this.seen = this.base;

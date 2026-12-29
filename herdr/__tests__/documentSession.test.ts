@@ -122,6 +122,15 @@ describe("DocumentSession", () => {
         expect(t.writes).toEqual(["a ty\n"]);
     });
 
+    it("keeps both when the body and the frontmatter were edited just before it heard", async () => {
+        const t = setup("---\ntitle: x\n---\na\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        t.staleUpdate("a typed\n", 0);
+        t.session.receive({ type: "frontmatterUpdate", frontmatter: "---\ntitle: y\n---\n", baseSyncVersion: 0 });
+        expect(t.session.editorText).toBe("---\ntitle: y\n---\na typed\n");
+    });
+
     it("sends nothing again for a late update that holds no new words", async () => {
         const t = setup("a\n");
         t.setDisk("agent\n");

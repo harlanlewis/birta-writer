@@ -2,7 +2,7 @@
  * birta-pane: Birta Writer's editor in a Herdr pane.
  *
  *   birta-pane <file>[:line]           edit here, in this pane
- *   birta-pane --open [--place beside|tab|overlay] <file>[:line]
+ *   birta-pane --open [--place beside|tab] <file>[:line]
  *                                      open it in a pane of its own
  */
 import * as fs from "fs";
@@ -66,7 +66,7 @@ async function main(): Promise<void> {
             stay: { type: "boolean" },
         },
     });
-    if (positionals.length !== 1) { throw new CannotOpen("Usage: birta-pane [--open] [--place beside|tab|overlay] <file>[:line]"); }
+    if (positionals.length !== 1) { throw new CannotOpen("Usage: birta-pane [--open] [--place beside|tab] <file>[:line]"); }
     const request = parseTarget(positionals[0], process.cwd());
     if (values.line && /^\d+$/.test(values.line)) { request.line = Number(values.line); }
     if (values.heading) { request.heading = values.heading; }

@@ -9,7 +9,7 @@ export interface Boot { isMac: boolean; theme: PaneTheme; readOnly: boolean; sho
 
 export interface BarAction { id: string; label: string }
 
-/** The strip above the document: a state the reader has to know about, and what they can do. */
+/** The strip under the document: a state the reader has to know about, and what they can do. */
 export interface BarState { text: string; actions: BarAction[] }
 
 export type ToPage = { type: "paneBar"; bar: BarState | null } | { type: "paneTheme"; theme: PaneTheme };
