@@ -1,0 +1,9 @@
+{
+  "name": "birta-writer-herdr-runtime",
+  "private": true,
+  "description": "What a Herdr pane draws the editor with. Installed on first use, from the lockfile beside this.",
+  "dependencies": {
+    "@zenbu-labs/pixel": "0.6.7",
+    "react": "19.2.0"
+  }
+}

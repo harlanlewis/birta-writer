@@ -10,6 +10,7 @@ import * as os from "os";
 import * as path from "path";
 import { parseArgs } from "util";
 import { HOLDER_ENV, holdTerminal } from "./holder";
+import { ensureRuntime } from "./install";
 import { type EditorKey, PaneKeys, takenChords } from "./keys";
 import { open, type Place, PLACES } from "./opener";
 import { CannotOpen, Pane } from "./pane";
@@ -18,11 +19,15 @@ import { parseTarget } from "./target";
 
 const home = os.homedir();
 const stateDir = path.join(process.env.XDG_STATE_HOME ?? path.join(home, ".local", "state"), "birta-writer-herdr");
+const dataDir = path.join(process.env.XDG_DATA_HOME ?? path.join(home, ".local", "share"), "birta-writer-herdr");
 const herdrHome = process.env.HERDR_APP_HOME ?? path.join(home, ".config", "herdr-app");
 
 function readJson(file: string): unknown {
     try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
 }
+
+/** Where the renderer is installed. Set by hand to run against another copy. */
+const RUNTIME_ENV = "BIRTA_PANE_RUNTIME";
 
 const logFile = path.join(stateDir, "pane.log");
 
@@ -61,15 +66,16 @@ async function main(): Promise<void> {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const holder = Number(process.env[HOLDER_ENV]);
     if (!holder) {
+        // Asked here, where the terminal still reads and prints as one.
+        process.env[RUNTIME_ENV] ??= await ensureRuntime(dataDir, path.join(__dirname, "runtime"));
         const code = await holdTerminal(__filename, process.argv.slice(2), fs.openSync(logFile, "a", 0o600));
         process.exit(code);
     }
 
-    const runtimeDir = process.env.BIRTA_PANE_RUNTIME ?? path.join(__dirname, "runtime");
     const isMac = process.platform === "darwin";
     const editorKeys = (readJson(path.join(__dirname, "editorKeys.json")) ?? { mac: [], other: [] }) as Record<"mac" | "other", EditorKey[]>;
     const started = await Pane.start({
-        renderer: loadRenderer(runtimeDir),
+        renderer: loadRenderer(process.env[RUNTIME_ENV]!),
         launcher: { pid: holder, command: [process.execPath, __filename], cwd: process.cwd() },
         modDir: __dirname, stateDir, tab: values.tab, log,
         keys: new PaneKeys(editorKeys[isMac ? "mac" : "other"], takenChords(readJson(path.join(herdrHome, "keys.json"))), isMac),

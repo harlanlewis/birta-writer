@@ -18,6 +18,8 @@ for (const built of ["dist/webview.js", "dist-herdr/birta-writer/birta-pane.js"]
 
 for (const name of fs.readdirSync(at("herdr/mod"))) { fs.copyFileSync(at("herdr/mod", name), path.join(mod, name)); }
 
+fs.cpSync(at("herdr/runtime"), path.join(mod, "runtime"), { recursive: true });
+
 // The page's own files, and no other surface's: the extension bundle in dist/ is not one.
 fs.rmSync(path.join(mod, "dist"), { recursive: true, force: true });
 for (const name of ["webview.js", "webview.css", "hostPalette.css", "katex.css", "chunks"]) {
