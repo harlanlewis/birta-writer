@@ -42,7 +42,13 @@ function tell(text: string): void {
     if (terminal) { fs.writeFileSync(terminal, `${text}\r\n`); } else { process.stderr.write(`${text}\n`); }
 }
 
+/** The oldest Node this is built for (`target` in esbuild.mjs). */
+const NODE_MAJOR = 22;
+
 async function main(): Promise<void> {
+    if (Number(process.versions.node.split(".")[0]) < NODE_MAJOR) {
+        throw new CannotOpen(`Birta Writer needs Node ${NODE_MAJOR} or later, and this is ${process.versions.node}.`);
+    }
     const { values, positionals } = parseArgs({
         allowPositionals: true,
         options: {

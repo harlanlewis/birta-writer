@@ -9,14 +9,14 @@ import * as path from "path";
 import type { EditorCommandId } from "../../shared/editorCommands";
 import type { ToExtensionMessage, ToWebviewMessage } from "../../shared/messages";
 import { type AssetServer, documentRoot, startAssetServer } from "./assetServer";
-import type { BarState, Boot, FromPage, ToPage } from "./bridge";
+import type { BarState, Boot, FromPage, PaneTheme, ToPage } from "./bridge";
 import { ask, claim, type Claim, type PaneReply, type PaneRequest } from "./claims";
 import { documentFile } from "./documentFile";
 import { DocumentSession, type DraftStore, type SessionStatus } from "./documentSession";
 import type { PaneKeys } from "./keys";
 import { openWeb, resolveLink, revealFile } from "./links";
 import { documentClaim, herdr, paneArguments, tabClaim } from "./opener";
-import type { PageHandlers, Renderer, RendererKey, RendererPage, RendererRoot } from "./renderer";
+import type { PageHandlers, Renderer, RendererKey, RendererPage, RendererRoot, TerminalColors } from "./renderer";
 import { changeSettings, loadSettings, type PaneSettings, saveSettings, settingsMessages } from "./settings";
 import { requestedLine } from "./target";
 
@@ -47,6 +47,13 @@ interface OpenDocument {
 /** Why a document cannot be shown, in words for the reader. */
 export class CannotOpen extends Error {}
 
+/** Dark is where light text reads on the background. A terminal that will not say what it has is taken as light. */
+function themeOf({ background }: TerminalColors): PaneTheme {
+    if (!background) { return { dark: false, background: null }; }
+    const [r = 0, g = 0, b = 0] = background;
+    return { dark: 0.299 * r + 0.587 * g + 0.114 * b < 128, background: `rgb(${r} ${g} ${b})` };
+}
+
 export class Pane {
     private document: OpenDocument | null = null;
     private page: RendererPage | null = null;
@@ -67,6 +74,7 @@ export class Pane {
             launcher: options.launcher,
             onKey: (event) => this.onKey(event),
             onFocus: (focused) => { if (!focused) { void this.document?.session.save(); } },
+            onColors: (colors) => this.post({ type: "paneTheme", theme: themeOf(colors) }),
             onExit: () => { void this.close(); },
         });
         // Closing the pane takes the terminal away with no warning, and the
@@ -149,7 +157,7 @@ export class Pane {
             stopWatching: watch(file, () => { void session.diskChanged(); }),
         };
         const boot: Boot = {
-            isMac: process.platform === "darwin", readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
+            isMac: process.platform === "darwin", theme: themeOf(this.root.info.colors), readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
         };
         const url = `${this.server.pageUrl}?boot=${encodeURIComponent(JSON.stringify(boot))}`;
         if (this.page) {

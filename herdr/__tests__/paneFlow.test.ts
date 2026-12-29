@@ -30,12 +30,14 @@ async function openPane(file: string) {
     const loaded: string[] = [];
     let body = "", version = 0, seq = 0, title = "";
     let handlers!: PageHandlers;
+    let onColors!: (colors: { background: number[] }) => void;
     let onKey!: (event: RendererKey) => boolean | void;
     const send = (message: unknown): void => handlers.onMessage("birta", JSON.stringify(message));
     const renderer: Renderer = {
         createRoot: (options) => {
             onKey = options.onKey;
-            return { render: () => undefined, setTitle: (t) => { title = t; }, setClipboard: () => undefined, setResume: () => undefined, stop: () => undefined };
+            onColors = options.onColors;
+            return { info: { colors: { background: [16, 16, 16] } }, render: () => undefined, setTitle: (t) => { title = t; }, setClipboard: () => undefined, setResume: () => undefined, stop: () => undefined };
         },
         createPage: (options) => {
             handlers = options;
@@ -64,11 +66,12 @@ async function openPane(file: string) {
     return {
         pane: started.pane, posted, loaded, send,
         title: () => title,
+        colors: (background: number[]) => onColors({ background }),
         key: (key: string, mods: Partial<RendererKey["mods"]>) =>
             onKey({ key, kind: "press", mods: { shift: false, alt: false, ctrl: false, super: false, ...mods } }),
         type: (text: string) => { body = text; send({ type: "update", content: text, baseSyncVersion: version, seq: ++seq }); },
         typeUnposted: (text: string) => { body = text; },
-        bar: () => (posted.filter((m) => m.type === "paneBar").at(-1) as unknown as ToPage).bar,
+        bar: () => (posted.filter((m) => m.type === "paneBar").at(-1) as unknown as Extract<ToPage, { type: "paneBar" }>).bar,
     };
 }
 
@@ -119,6 +122,15 @@ describe("a pane", () => {
         process.emit("SIGTERM");
         await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
         expect(fs.readFileSync(file, "utf8")).toBe("last words\n");
+    });
+
+    it("opens in the terminal's light or dark, and follows a change", async () => {
+        const p = await openPane(put("a.md", "a\n"));
+        const boot = JSON.parse(new URL(p.loaded[0]).searchParams.get("boot")!) as { theme: unknown };
+        expect(boot.theme).toEqual({ dark: true, background: "rgb(16 16 16)" });
+        p.colors([250, 250, 250]);
+        expect(p.posted.at(-1)).toEqual({ type: "paneTheme", theme: { dark: false, background: "rgb(250 250 250)" } });
+        await p.pane.close();
     });
 
     it("saves at once on Cmd+S and on Ctrl+S", async () => {

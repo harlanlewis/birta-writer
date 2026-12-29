@@ -11,6 +11,7 @@
  * window.__i18n set first.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { FIXED_COMMAND_CHORDS } from "../../shared/fixedChords";
 import { mockVscodeApi } from "./setup";
 import type { HostShortcut } from "../../shared/hostProfile";
 
@@ -448,7 +449,7 @@ describe("shortcutsHelp — every printed chord is a live keymap binding", () =>
         // row left in place would print a key that no longer does anything,
         // and this is the only place the two tables are compared.
         const { KEYMAP_CHORDS, LABEL_CHORDS } = await import("../../shared/__tests__/keymapChords");
-        const printed = LABEL_CHORDS["webview/components/shortcutsHelp/index.ts"]!;
+        const printed = [...LABEL_CHORDS["webview/components/shortcutsHelp/index.ts"]!, ...Object.values(FIXED_COMMAND_CHORDS)];
         const bound = new Set(Object.values(KEYMAP_CHORDS).flatMap((chords) => Object.keys(chords)));
         expect(printed.length).toBeGreaterThan(0);
         const orphans = printed.filter((chord) => !bound.has(chord));
@@ -459,9 +460,10 @@ describe("shortcutsHelp — every printed chord is a live keymap binding", () =>
         // The set of chords rendered on BOTH platforms, mapped back to their
         // ProseMirror spelling, must equal the fixture's list: a row added
         // here without listing its chord, or a chord listed here with its
-        // row gone, fails.
+        // row gone, fails. The formatting rows name a command rather than a
+        // chord, so theirs come from the table that command's chord is in.
         const { LABEL_CHORDS } = await import("../../shared/__tests__/keymapChords");
-        const printed = LABEL_CHORDS["webview/components/shortcutsHelp/index.ts"]!
+        const printed = [...LABEL_CHORDS["webview/components/shortcutsHelp/index.ts"]!, ...Object.values(FIXED_COMMAND_CHORDS)]
             .map(sameChord).sort();
         const rendered = new Set<string>();
         for (const isMac of [true, false]) {

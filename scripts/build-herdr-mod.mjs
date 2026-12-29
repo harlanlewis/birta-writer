@@ -20,6 +20,9 @@ for (const name of fs.readdirSync(at("herdr/mod"))) { fs.copyFileSync(at("herdr/
 
 fs.cpSync(at("herdr/runtime"), path.join(mod, "runtime"), { recursive: true });
 
+// What the bundles inline, and this program itself, are redistributed here too.
+for (const name of ["LICENSE", "LICENSE-MIT", "licenses"]) { fs.cpSync(at(name), path.join(mod, name), { recursive: true }); }
+
 // The page's own files, and no other surface's: the extension bundle in dist/ is not one.
 fs.rmSync(path.join(mod, "dist"), { recursive: true, force: true });
 for (const name of ["webview.js", "webview.css", "hostPalette.css", "katex.css", "chunks"]) {

@@ -24,7 +24,11 @@ export interface PageHandlers {
     onOpenWindow(): "deny";
 }
 
+/** The colours the terminal reports, null where it did not answer. */
+export interface TerminalColors { background: readonly number[] | null }
+
 export interface RendererRoot {
+    readonly info: { colors: TerminalColors };
     render(element: unknown): void;
     setTitle(text: string): void;
     setClipboard(text: string): void;
@@ -44,6 +48,7 @@ interface Pixel {
         launcher: { pid: number; command: string[]; cwd: string };
         onKey(event: RendererKey): boolean | void;
         onFocus(focused: boolean): void;
+        onColors(colors: TerminalColors): void;
         onExit(code: number): void;
     }): RendererRoot;
 }

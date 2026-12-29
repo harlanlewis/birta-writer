@@ -247,6 +247,16 @@ jobs:
           mkdir -p releases && pnpm run package
           cp "$RUNNER_TEMP/CHANGELOG.repo.md" CHANGELOG.md
 
+      # The Herdr mod (herdr/README.md), as a folder to unpack into Herdr's mods.
+      - name: Package the Herdr mod
+        if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          pnpm build:herdr
+          cd dist-herdr
+          zip -qr "../releases/birta-writer-herdr-$VERSION.zip" birta-writer
+
       # Supply chain (MAR-130). A source audit can only tell you what the source
       # does; it cannot tell you the published binary was built from it. This
       # signs a Sigstore-backed provenance statement binding the VSIX's digest to
@@ -259,7 +269,9 @@ jobs:
         if: steps.plan.outputs.release == 'true'
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: releases/*.vsix
+          subject-path: |
+            releases/*.vsix
+            releases/*.zip
 
       # A plain checksum for anyone who just wants to compare two files without
       # installing tooling. NOTE: the VSIX is not yet byte-reproducible — vsce
@@ -271,7 +283,7 @@ jobs:
         if: steps.plan.outputs.release == 'true'
         run: |
           cd releases
-          sha256sum *.vsix | tee SHA256SUMS.txt
+          sha256sum *.vsix *.zip | tee SHA256SUMS.txt
           vsix=$(echo *.vsix)
           {
             printf '\n---\n\n### Verifying this release\n\n'
@@ -306,6 +318,7 @@ jobs:
           body_path: RELEASE_NOTES.md
           files: |
             releases/*.vsix
+            releases/*.zip
             releases/SHA256SUMS.txt
 
       - name: Hand the VSIX to the publish job

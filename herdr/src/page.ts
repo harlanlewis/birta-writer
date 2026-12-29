@@ -4,12 +4,10 @@
  * document. `docs/HOSTING.md` is the contract it fills.
  */
 import { HOST_PROFILES, type HostProfile } from "../../shared/hostProfile";
-import type { BarState, Boot, FromPage, ToPage } from "./bridge";
+import type { BarState, Boot, FromPage, PaneTheme, ToPage } from "./bridge";
 
-interface TerminalTheme { background: string | [number, number, number] }
 interface PageWindow {
     birtaPane: { post(json: string): void };
-    pixel?: { theme(): TerminalTheme; onTheme(cb: () => void): void };
     acquireVsCodeApi?: unknown;
 }
 
@@ -30,19 +28,13 @@ page.acquireVsCodeApi = () => ({
     setState: (next: unknown) => { state = next; },
 });
 
-function channels(color: TerminalTheme["background"]): number[] {
-    if (Array.isArray(color)) { return color; }
-    return (color.match(/[0-9a-f]{2}/gi) ?? []).map((pair) => parseInt(pair, 16));
-}
-
-/** Follow the terminal: its background says whether the page is light or dark. */
-function followTheme(): void {
-    const background = page.pixel?.theme().background;
-    if (!background) { return; }
-    const [r = 255, g = 255, b = 255] = channels(background);
-    const light = 0.299 * r + 0.587 * g + 0.114 * b > 128;
-    document.body.classList.toggle("vscode-light", light);
-    document.body.classList.toggle("vscode-dark", !light);
+/** Follow the terminal, whose background the pane reads. */
+function setTheme({ dark, background }: PaneTheme): void {
+    document.body.classList.toggle("vscode-light", !dark);
+    document.body.classList.toggle("vscode-dark", dark);
+    // Redeclared over the palette's, so the document has no edge against the pane around it.
+    const root = document.documentElement.style;
+    if (background) { root.setProperty("--vscode-editor-background", background); } else { root.removeProperty("--vscode-editor-background"); }
 }
 
 function showBar(bar: BarState | null): void {
@@ -65,8 +57,9 @@ function showBar(bar: BarState | null): void {
 }
 
 window.addEventListener("message", (event: MessageEvent<ToPage | { type: string }>) => {
-    if (event.data?.type === "paneBar") { showBar((event.data as ToPage).bar); }
+    const message = event.data as ToPage;
+    if (message?.type === "paneBar") { showBar(message.bar); }
+    if (message?.type === "paneTheme") { setTheme(message.theme); }
 });
 
-followTheme();
-page.pixel?.onTheme(followTheme);
+setTheme(boot.theme);

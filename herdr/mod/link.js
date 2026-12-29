@@ -11,9 +11,12 @@ export async function handleLink({ link, source }) {
   if (source.pane) args.push("--pane", source.pane);
   if (source.tab) args.push("--tab", source.tab);
   if (link.line) args.push("--line", String(link.line));
-  const result = await exec("node", [...args, "--", link.path]);
-  if (result.code !== 0) {
-    notify({ title: "Could not open in Birta Writer", body: result.stderr.trim(), level: "error" });
+  try {
+    const result = await exec("node", [...args, "--", link.path]);
+    if (result.code !== 0) throw new Error(result.stderr.trim());
+  } catch (err) {
+    // Node missing lands here too: exec rejects when the program can't start.
+    notify({ title: "Could not open in Birta Writer", body: String(err?.message ?? err), level: "error" });
   }
   return "handled";
 }
