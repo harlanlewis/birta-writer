@@ -716,6 +716,21 @@ function onDocChanged(): void {
 }
 
 /**
+ * Name the document about to open, for a flush that lands before
+ * `createEditor` runs. The format's module may still be loading then (MDX is
+ * a chunk of its own), and answering with nothing would have the host write
+ * an empty file. A live editor answers for itself, so this leaves it alone.
+ */
+export function expectDocument(markdown: string): void {
+    if (!_editor) { _savedMarkdown = markdown; }
+}
+
+/** Whether `flushPendingEdit` is leaving out edits, made while the document is still streaming in. */
+export function flushOwesEdits(): boolean {
+    return !_isSettled && _editedWhileStreaming;
+}
+
+/**
  * Serialize immediately for a save flush and return the freshest file-ready
  * (display-space) markdown, whether or not it changed since the last sync.
  * Cancels any pending sync and returns the scheduler to its leading-ready

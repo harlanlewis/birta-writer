@@ -12,7 +12,7 @@ interface PageWindow {
 }
 
 const page = window as unknown as PageWindow;
-const boot = JSON.parse(new URLSearchParams(location.search).get("boot") ?? "{}") as Boot;
+const boot = JSON.parse(new URLSearchParams(location.hash.slice(1)).get("boot") ?? "{}") as Boot;
 
 (window as unknown as { __i18n: unknown }).__i18n = {
     ...boot.settings,

@@ -76,6 +76,7 @@ export function loadRenderer(runtimeDir: string): Renderer {
             key: ++shown,
             // The renderer's own menu is a browser's: back, reload, open link.
             onContextMenu: () => undefined,
+            devtools: false,
             ...handlers, page, src, autoFocus: true, style: { width: "100%", height: "100%" },
         })),
     };

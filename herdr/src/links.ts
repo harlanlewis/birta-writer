@@ -24,7 +24,8 @@ function resolverFor(root: string): ResolverIo {
         // Git's own answer to what is in the project. A folder that is not a
         // repository has no index, and its links resolve by path alone.
         getFileIndex: () => index ??= new Promise((resolve) => {
-            execFile("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            // A repository can name a program for git to run as it lists files.
+            execFile("git", ["-c", "core.fsmonitor=false", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                 { maxBuffer: INDEX_BYTES },
                 (err, stdout) => resolve(err ? [] : stdout.split("\0").filter(Boolean).map((name) => path.join(root, name))));
         }),

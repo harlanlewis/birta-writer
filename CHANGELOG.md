@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving an `.mdx` file in the moment it is opening no longer risks writing it back empty. The first save could arrive before the editor had finished loading MDX support, and was answered with no text.
+
 ---
 
 ## [2026.1228.0] - 2026, December 28

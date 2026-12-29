@@ -30,7 +30,7 @@ import { setDocumentBase } from "./components/imageView/documentBase";
 import { dispatchPathSuggestions } from "./components/pathLink/pathComplete";
 import { dispatchLinkTargetSuggestions, dispatchLinkTargetPicked, dispatchLinkTargetResolved } from "./components/pathLink/linkTargetComplete";
 import { dispatchImgPathSuggestions, dispatchImagePathResolved } from "./components/imageView/imgPathComplete";
-import { setLogTableSel, syncExternalContent, flushPendingEdit, acknowledgeFlush } from "./editor";
+import { setLogTableSel, syncExternalContent, flushOwesEdits, flushPendingEdit, acknowledgeFlush } from "./editor";
 import { regateCalcCues, regateNoteMarkers, setProofreadConfig, failAgentRun, markAgentRunning, reportAgentProgress, settleAgentRun } from "./plugins";
 import { mergeAgentResult } from "./editor";
 import { notifyAgentMergeResult } from "./messaging";
@@ -440,7 +440,7 @@ export function createMessageHandlers(
                 bankOpenHtmlPanel(view);
                 bankOpenBlockSourcePanel(view);
             }
-            notifyFlushResult(msg.id, flushPendingEdit(msg.id));
+            notifyFlushResult(msg.id, flushPendingEdit(msg.id), flushOwesEdits());
         },
         flushAck(msg) {
             // The extension's verdict on our flushResult: commit the parked

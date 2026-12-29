@@ -38,7 +38,7 @@ installCrashReporter();
 // wrong (webview/contentWidth.ts).
 applyBootContentWidth();
 import {
-    createEditor,
+    createEditor, expectDocument,
     getEditorView,
     holdsBodyLine,
     registerSelectionChangeHandler,
@@ -575,6 +575,7 @@ async function initEditor(
     if (format) {
         documentFormat = format;
     }
+    expectDocument(markdown);
     // Resolved before the old editor is torn down, so a failed mdx chunk load
     // cannot leave the pane empty-handed with the previous editor destroyed.
     const formatModule = await resolveFormat(documentFormat);

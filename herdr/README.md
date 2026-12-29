@@ -6,7 +6,7 @@ A mod for [Herdr](https://herdr.dev) that opens Markdown files in a pane and edi
 
 ## Install
 
-You need Herdr on macOS or Linux, and Node 22 or later on your `PATH`. Download `birta-writer-herdr-<version>.zip` from the [latest release](https://github.com/harlanlewis/birta-writer/releases/latest) and unpack it into your mods:
+You need Herdr on macOS or Linux, and Node 22 or later on your `PATH`. It has been used on macOS only so far. On Linux the browser engine runs in Chromium's sandbox, which some distributions (Ubuntu since 23.10) allow only for programs with an AppArmor profile; without one the pane will not open. Download `birta-writer-herdr-<version>.zip` from the [latest release](https://github.com/harlanlewis/birta-writer/releases/latest) and unpack it into your mods:
 
 ```bash
 unzip birta-writer-herdr-*.zip -d ~/.config/herdr-app/mods

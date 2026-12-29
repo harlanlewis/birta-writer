@@ -40,7 +40,8 @@ export interface PaneOptions {
 
 /** A document and the page that shows it. The two live and die together, so nothing one page says can reach another's file. */
 interface OpenDocument {
-    page: RendererPage;
+    /** Null until it is this document's turn: a page says it is ready once, and has to be heard. */
+    page: RendererPage | null;
     file: string;
     root: string;
     session: DocumentSession;
@@ -49,7 +50,7 @@ interface OpenDocument {
     stopWatching(): void;
 }
 
-interface Loaded { open: OpenDocument; src: string; handlers: PageHandlers }
+interface Loaded { open: OpenDocument; src: string; handlers: PageHandlers; createPage(): RendererPage }
 
 /** Why a document cannot be shown, in words for the reader. */
 export class CannotOpen extends Error {}
@@ -150,16 +151,20 @@ export class Pane {
                 return;
             }
             const next = this.load(taken.file, taken.claim, request);
-            const last = await this.leave();
+            const left = this.document;
+            const last = await this.leave().catch((err: unknown) => { letGo(next.open); throw err; });
             this.show(next);
             last?.close();
+            if (left && left.session.current.kind !== "ok") {
+                this.say(`${path.basename(left.file)} has changes that were not saved. Open it again to settle them.`);
+            }
         } catch (err) {
             this.say(err instanceof CannotOpen ? err.message : `Could not open ${path.basename(request.file)}.`);
             this.options.log(`open failed: ${String(err)}`);
         }
     }
 
-    /** Read a document and make its page. Throws before anything on screen has changed. */
+    /** Read a document. Throws before anything on screen has changed. */
     private load(file: string, held: Claim, request: PaneRequest): Loaded {
         const disk = documentFile(file);
         const read = disk.read();
@@ -174,7 +179,8 @@ export class Pane {
             isMac: process.platform === "darwin", theme: themeOf(this.root.info.colors), readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
             settings: bootSettings(this.settings),
         };
-        const src = `${this.server.pageUrl}?boot=${encodeURIComponent(JSON.stringify(boot))}`;
+        // After the "#", which is not sent, so its length is not the server's to refuse.
+        const src = `${this.server.pageUrl}#boot=${encodeURIComponent(JSON.stringify(boot))}`;
         const handlers: PageHandlers = {
             onOpenWindow: () => "deny",
             onMessage: (channel, data) => {
@@ -183,22 +189,24 @@ export class Pane {
             },
         };
         const open: OpenDocument = {
-            page: this.options.renderer.createPage({
-                ...handlers, src, preload: path.join(this.options.modDir, "preload.js"),
-                persist: false, partition: "birta-writer", size: { width: 800, height: 600 },
-                // macOS checks spelling itself. Elsewhere the engine fetches a dictionary.
-                browserWindowOptions: { webPreferences: { spellcheck: process.platform === "darwin" } },
-            }),
+            page: null,
             file, root: documentRoot(file), session, claim: held,
             reveal: requestedLine(request, session.editorText),
             stopWatching: watch(file, () => { void session.diskChanged(); }),
         };
-        return { open, src, handlers };
+        const createPage = (): RendererPage => this.options.renderer.createPage({
+            ...handlers, src, preload: path.join(this.options.modDir, "preload.js"),
+            persist: false, partition: "birta-writer", size: { width: 800, height: 600 },
+            // macOS checks spelling itself. Elsewhere the engine fetches a dictionary.
+            browserWindowOptions: { webPreferences: { spellcheck: process.platform === "darwin" } },
+        });
+        return { open, src, handlers, createPage };
     }
 
-    private show({ open, src, handlers }: Loaded): void {
+    private show({ open, src, handlers, createPage }: Loaded): void {
         this.notice = null;
         this.document = open;
+        open.page = createPage();
         this.options.renderer.show(this.root, open.page, src, handlers);
         this.root.setResume(paneArguments({ file: open.file }, this.options.tab));
         this.showStatus();
@@ -208,9 +216,12 @@ export class Pane {
     private async leave(): Promise<RendererPage | null> {
         const leaving = this.document;
         if (!leaving) { return null; }
-        await leaving.session.close();
-        leaving.stopWatching();
-        leaving.claim.release();
+        const whole = await leaving.session.close();
+        if (!whole) {
+            this.options.log(`${leaving.file}: the page did not hand over all its text`);
+            if (!this.closing) { throw new CannotOpen(`${path.basename(leaving.file)} is still being saved. Try again in a moment.`); }
+        }
+        letGo(leaving);
         this.document = null;
         return leaving.page;
     }
@@ -223,7 +234,7 @@ export class Pane {
             message = { ...message, format, documentBase: this.server.serveImages(open.file, open.root) };
         }
         const origin = JSON.stringify(this.origin);
-        open.page.cdp("Runtime.evaluate", { expression: `location.origin === ${origin} && window.postMessage(${JSON.stringify(message)}, ${origin})` })
+        void open.page?.cdp("Runtime.evaluate", { expression: `location.origin === ${origin} && window.postMessage(${JSON.stringify(message)}, ${origin})` })
             .catch((err: unknown) => this.options.log(`post ${message.type} failed: ${String(err)}`));
     }
 
@@ -285,7 +296,8 @@ export class Pane {
             case "setToolbarLayout": case "tocVisibility": case "tocWidth": case "setTocPosition":
             case "setBlockHandles": case "setCalcAutoInsert": case "setChecklistSink": case "setNoteHighlight":
             case "reviewGroupByType": case "setProofreadOption": case "styleAddException":
-                this.settings = changeSettings(this.settings, message);
+                // Read again first: another pane may have changed something else.
+                this.settings = changeSettings(loadSettings(this.settingsFile), message);
                 saveSettings(this.settingsFile, this.settings);
                 settingsMessages(this.settings).forEach((m) => this.post(open, m));
                 return;
@@ -333,6 +345,7 @@ export class Pane {
         const letter = /^[A-Z0-9]$/.test(upper);
         const press = {
             key: event.key, modifiers: 4 | (event.mods.alt ? 1 : 0) | (event.mods.shift ? 8 : 0),
+            ...(EDITING[event.key.toLowerCase()] ? { commands: [EDITING[event.key.toLowerCase()]] } : {}),
             ...(letter ? { code: /\d/.test(upper) ? `Digit${upper}` : `Key${upper}`, windowsVirtualKeyCode: upper.charCodeAt(0) } : {}),
         };
         const page = this.document?.page;
@@ -353,10 +366,10 @@ export class Pane {
         if (!open) { return; }
         const status = open.session.current;
         this.root.setTitle(`${path.basename(open.file)}${MARKS[status.kind]}`);
-        this.post(open, { type: "paneBar", bar: this.bar(status, open.session.readOnly) });
+        this.post(open, { type: "paneBar", bar: this.bar(status, open.session.readOnly, open.session.hasDraft) });
     }
 
-    private bar(status: SessionStatus, readOnly: boolean): BarState | null {
+    private bar(status: SessionStatus, readOnly: boolean, kept: boolean): BarState | null {
         switch (status.kind) {
             case "conflict":
                 return {
@@ -368,9 +381,9 @@ export class Pane {
                     ],
                 };
             case "missing":
-                return { text: "This file was moved or deleted. A draft of your text is kept, and saving starts again if the file comes back.", actions: [] };
+                return { text: `This file was moved or deleted. ${kept ? "A draft of your text is kept, and saving" : "Saving"} starts again if the file comes back.`, actions: [] };
             case "failed":
-                return { text: `Could not save: ${status.reason}. A draft of your text is kept.`, actions: [{ id: "save", label: "Try Again" }] };
+                return { text: `Could not save: ${status.reason}. ${kept ? "A draft of your text is kept." : "Your text could not be kept as a draft either, so copy it before you close this pane."}`, actions: [{ id: "save", label: "Try Again" }] };
             case "ok":
                 if (this.notice) { return { text: this.notice, actions: [{ id: "dismiss", label: "Close" }] }; }
                 return readOnly ? { text: "Read-only: you do not have permission to change this file.", actions: [] } : null;
@@ -405,9 +418,17 @@ export class Pane {
     }
 }
 
+/** The engine's names for what these keys do. A press sent to it does nothing to the clipboard or the selection without one. */
+const EDITING: Readonly<Record<string, string>> = { a: "SelectAll", c: "Copy", v: "Paste", x: "Cut" };
+
 const MARKS: Readonly<Record<SessionStatus["kind"], string>> = {
     ok: "", conflict: " (changed on disk)", missing: " (file is gone)", failed: " (not saved)",
 };
+
+function letGo(open: OpenDocument): void {
+    open.stopWatching();
+    open.claim.release();
+}
 
 /** Bring forward the pane that already has the document. */
 export async function focusElsewhere({ terminal }: PaneReply): Promise<void> {

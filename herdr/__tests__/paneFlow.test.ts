@@ -37,6 +37,7 @@ async function openPane(file: string, beforeReady = (): void => undefined) {
     let onKey!: (event: RendererKey) => boolean | void;
     let elsewhere: string | null = null;
     let origin = "", clipboard = "", pages = 0;
+    let slow = 0;
     const closed: number[] = [];
     const cdpKeys: Record<string, unknown>[] = [];
     const say = (to: PageHandlers, from: string, message: unknown): void => to.onMessage("birta", { origin: from, json: JSON.stringify(message) });
@@ -62,7 +63,10 @@ async function openPane(file: string, beforeReady = (): void => undefined) {
                     const window = { postMessage: (message: Posted) => {
                         posted.push(message);
                         if (message.type === "init" || message.type === "externalUpdate") { body = String(message.content); version = Number(message.syncVersion); }
-                        if (message.type === "flushSave") { say(own, origin, { type: "flushResult", id: message.id, content: body, baseSyncVersion: version, seq: ++seq }); }
+                        if (message.type === "flushSave") {
+                            const answer = { type: "flushResult", id: message.id, content: body, baseSyncVersion: version, seq: ++seq };
+                            if (slow) { setTimeout(() => say(own, origin, answer), slow); } else { say(own, origin, answer); }
+                        }
                     } };
                     new Function("window", "location", String(params?.expression))(window, { origin: elsewhere ?? origin });
                     return Promise.resolve({});
@@ -73,7 +77,7 @@ async function openPane(file: string, beforeReady = (): void => undefined) {
         show: () => undefined,
     };
     const started = await Pane.start({
-        renderer, modDir: dir, stateDir: path.join(dir, "s"), keys: new PaneKeys([], new Set(["cmd+b"]), true),
+        renderer, modDir: dir, stateDir: path.join(dir, "s"), keys: new PaneKeys([], new Set(["cmd+b", "cmd+c"]), true),
         launcher: { pid: 1, command: [], cwd: dir }, log: () => undefined,
     }, { file });
     if (!("pane" in started)) { throw new Error("already open"); }
@@ -83,7 +87,9 @@ async function openPane(file: string, beforeReady = (): void => undefined) {
         pane: started.pane, posted, loaded, send, closed, cdpKeys,
         handlers: () => handlers,
         /** The page has gone to another site. */
-        navigate: (to: string) => { elsewhere = to; },
+        navigate: (to: string | null) => { elsewhere = to; },
+        /** The page takes this long to hand its text over. */
+        slowDown: (ms: number) => { slow = ms; },
         clipboard: () => clipboard,
         blur: () => onFocus(false),
         title: () => title,
@@ -147,7 +153,7 @@ describe("a pane", () => {
 
     it("opens in the terminal's light or dark, and follows a change", async () => {
         const p = await openPane(put("a.md", "a\n"));
-        const boot = JSON.parse(new URL(p.loaded[0]).searchParams.get("boot")!) as { theme: unknown };
+        const boot = JSON.parse(new URLSearchParams(new URL(p.loaded[0]).hash.slice(1)).get("boot")!) as { theme: unknown };
         expect(boot.theme).toEqual({ dark: true, background: "rgb(16 16 16)" });
         p.colors([250, 250, 250]);
         expect(p.posted.at(-1)).toEqual({ type: "paneTheme", theme: { dark: false, background: "rgb(250 250 250)" } });
@@ -192,6 +198,27 @@ describe("a pane", () => {
         expect([b, c].map((f) => fs.readFileSync(f, "utf8"))).toEqual(["b\n", "c typed\n"]);
     });
 
+    it("shows the next document however long the last one took to save", async () => {
+        const file = put("a.md", "a\n"); put("b.md", "b\n");
+        const p = await openPane(file);
+        p.typeUnposted("slow words\n");
+        p.slowDown(300);
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.posted.filter((m) => m.type === "init").map((m) => m.content)).toEqual(["a\n", "b\n"]), 3000);
+        expect(fs.readFileSync(file, "utf8")).toBe("slow words\n");
+        p.slowDown(0);
+        await p.pane.close();
+    });
+
+    it("keeps what another pane set when a menu here changes something else", async () => {
+        const p = await openPane(put("a.md", "a\n"));
+        const settings = path.join(dir, "s", "settings.json");
+        fs.writeFileSync(settings, JSON.stringify({ fontPreset: "serif" }));
+        p.send({ type: "setToolbarVisible", visible: false });
+        expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toMatchObject({ fontPreset: "serif", toolbar: { visible: false } });
+        await p.pane.close();
+    });
+
     it("tells a page from anywhere else nothing, and takes nothing from it", async () => {
         const file = put("a.md", "secret\n");
         const p = await openPane(file);
@@ -203,6 +230,7 @@ describe("a pane", () => {
         }
         p.colors([0, 0, 0]);
         expect(p.posted).toHaveLength(before);
+        p.navigate(null);
         await p.pane.close();
         expect(fs.readFileSync(file, "utf8")).toBe("secret\n");
     }, 10_000);
@@ -273,6 +301,9 @@ describe("a pane", () => {
         expect(p.posted.find((m) => m.type === "init")).toHaveProperty("documentBase.url");
         expect(p.key("b", { ctrl: true })).toBe(true);
         await vi.waitFor(() => expect(p.cdpKeys.map((k) => [k.type, k.key, k.modifiers])).toEqual([["rawKeyDown", "b", 4], ["keyUp", "b", 4]]));
+        p.key("c", { ctrl: true });
+        await vi.waitFor(() => expect(p.cdpKeys).toHaveLength(4));
+        expect(p.cdpKeys[2]).toMatchObject({ key: "c", commands: ["Copy"] });
         await p.pane.close();
     });
 
@@ -282,7 +313,7 @@ describe("a pane", () => {
         put("b.md", "b\n");
         p.send({ type: "openFile", path: "b.md" });
         await vi.waitFor(() => expect(p.loaded).toHaveLength(2));
-        const boot = JSON.parse(new URL(p.loaded[1]).searchParams.get("boot")!) as { settings: { toolbar: unknown } };
+        const boot = JSON.parse(new URLSearchParams(new URL(p.loaded[1]).hash.slice(1)).get("boot")!) as { settings: { toolbar: unknown } };
         expect(boot.settings.toolbar).toMatchObject({ visible: false });
         await p.pane.close();
     });
@@ -301,6 +332,39 @@ describe("a pane", () => {
         put("notes.md", "n\n");
         p.send({ type: "getLinkTargetSuggestions", id: "q", query: "note" });
         await vi.waitFor(() => expect(p.posted.at(-1)).toEqual({ type: "linkTargetSuggestions", id: "q", items: [{ relative: "notes.md", rootRelative: "/notes.md" }] }));
+        await p.pane.close();
+    });
+
+    it("asks every time until a conflict is settled, however often the pane is closed", async () => {
+        const file = put("a.md", "a\n");
+        let p = await openPane(file);
+        p.type("mine\n");
+        fs.writeFileSync(file, "agent\n");
+        p.blur();
+        await vi.waitFor(() => expect(p.bar()?.actions).toHaveLength(3));
+        for (let i = 0; i < 3; i++) {
+            await p.pane.close();
+            p = await openPane(file);
+            expect(p.bar()?.actions).toHaveLength(3);
+            p.blur();
+            await new Promise((resolve) => { setTimeout(resolve, AUTOSAVE_MS + 100); });
+            expect(fs.readFileSync(file, "utf8")).toBe("agent\n");
+        }
+        put("b.md", "b\n");
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.title()).toBe("b.md"));
+        await vi.waitFor(() => expect(p.bar()?.text).toContain("a.md has changes"));
+        await p.pane.close();
+        expect(fs.readFileSync(file, "utf8")).toBe("agent\n");
+    }, 10_000);
+
+    it("lists files without running what a repository's config names", async () => {
+        execFileSync("git", ["init", "-q", dir]);
+        execFileSync("git", ["-C", dir, "config", "core.fsmonitor", `touch ${path.join(dir, "ran")}; false`]);
+        const p = await openPane(put("a.md", "a\n"));
+        p.send({ type: "getLinkTargetSuggestions", id: "q", query: "a" });
+        await vi.waitFor(() => expect(p.posted.at(-1)?.type).toBe("linkTargetSuggestions"));
+        expect(fs.existsSync(path.join(dir, "ran"))).toBe(false);
         await p.pane.close();
     });
 });

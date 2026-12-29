@@ -59,6 +59,7 @@ beforeAll(() => {
 import {
     createEditor,
     getEditorView,
+    expectDocument,
     flushPendingEdit,
     syncExternalContent,
 } from "../editor";
@@ -144,11 +145,19 @@ describe("createEditor lifecycle robustness (MAR-148)", () => {
         container.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
         expect(flushPendingEdit("t:2")).toBe(FENCED);
 
+        // The next document, named while its format is still loading: a flush
+        // answers with that one, not with nothing and not with the last.
+        expectDocument("coming\n");
+        expect(flushPendingEdit("t:named")).toBe("coming\n");
+
         // A later successful init recovers the pipeline completely.
         grammarGate.fail = false;
         const recovered = await createEditor(container, "recovered\n", vi.fn());
         expect(getEditorView()).not.toBeNull();
         expect(flushPendingEdit("t:3")).toBe("recovered\n");
+        // A live editor answers for itself.
+        expectDocument("someone else's\n");
+        expect(flushPendingEdit("t:4")).toBe("recovered\n");
         await recovered.destroy();
     });
 });

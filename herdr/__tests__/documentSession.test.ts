@@ -4,7 +4,7 @@ import type { DiskRead } from "../src/documentFile";
 import { AUTOSAVE_MS, DocumentSession, type Draft, type SessionStatus } from "../src/documentSession";
 
 /** A page that answers a flush with what it holds, as the real editor does. */
-function setup(initial: string, options: { draft?: Draft; writable?: boolean; answersFlush?: boolean } = {}) {
+function setup(initial: string, options: { draft?: Draft; writable?: boolean; answersFlush?: boolean; patience?: number } = {}) {
     let disk: DiskRead = { kind: "text", text: initial };
     let draft: Draft | null = options.draft ?? null;
     let seq = 0;
@@ -14,6 +14,8 @@ function setup(initial: string, options: { draft?: Draft; writable?: boolean; an
     const posted: ToWebviewMessage[] = [];
     const statuses: SessionStatus[] = [];
     let failWrite = false;
+    let failDraft = false;
+    let owes = 0;
     let writable = options.writable ?? true;
     const session: DocumentSession = new DocumentSession({
         file: {
@@ -25,14 +27,16 @@ function setup(initial: string, options: { draft?: Draft; writable?: boolean; an
             },
             writable: () => writable,
         },
-        draft: { load: () => draft, save: (t) => { draft = t; }, clear: () => { draft = null; } },
-        flushTimeoutMs: 50,
+        draft: { load: () => draft, save: (t) => { if (failDraft) { throw new Error("disk full"); } draft = t; }, clear: () => { draft = null; } },
+        flushTimeoutMs: options.patience ?? 50,
         onStatus: (s) => statuses.push(s),
         post: (m) => {
             posted.push(m);
             if (m.type === "init" || m.type === "externalUpdate") { body = m.content; version = m.syncVersion; }
             if (m.type === "flushSave" && options.answersFlush !== false) {
-                session.receive({ type: "flushResult", id: m.id, content: body, baseSyncVersion: version, seq: ++seq });
+                const late = owes > 0;
+                if (late) { owes--; }
+                session.receive({ type: "flushResult", id: m.id, content: late ? initial : body, baseSyncVersion: version, seq: ++seq, ...(late ? { owesEdits: true } : {}) });
             }
         },
     }, initial);
@@ -51,6 +55,9 @@ function setup(initial: string, options: { draft?: Draft; writable?: boolean; an
         staleUpdate: (text: string, base: number) => session.receive({ type: "update", content: text, baseSyncVersion: base, seq: ++seq }),
         setDisk: (d: DiskRead | string) => { disk = typeof d === "string" ? { kind: "text", text: d } : d; },
         setWritable: (v: boolean) => { writable = v; },
+        failDrafts: () => { failDraft = true; },
+        /** The next `n` answers leave out what was typed: the document is still loading. */
+        owe: (n: number) => { owes = n; },
         failWrites: (v: boolean) => { failWrite = v; },
     };
 }
@@ -263,5 +270,32 @@ describe("DocumentSession", () => {
         expect(t.session.editorText).toContain("new");
         t.session.receive({ type: "frontmatterUpdate", frontmatter: "---\nt: 2\n---\n\n", baseSyncVersion: 0 });
         expect(t.session.editorText).toBe("---\nt: 2\n---\n\nnew\n");
+    });
+
+    it("waits, on close, for words the page is still holding", async () => {
+        const t = setup("a\n", { patience: 2000 });
+        t.typeUnposted("ab\n");
+        t.owe(3);
+        const closing = t.session.close();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await closing).toBe(true);
+        expect(t.writes).toEqual(["ab\n"]);
+    });
+
+    it("says so when the page never hands its text over", async () => {
+        const t = setup("a\n", { answersFlush: false });
+        const closing = t.session.close();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(await closing).toBe(false);
+    });
+
+    it("says a save failed when the draft cannot be kept either", async () => {
+        const t = setup("a\n");
+        t.failWrites(true);
+        t.failDrafts();
+        t.type("ab\n");
+        await t.session.save();
+        expect(t.session.current.kind).toBe("failed");
+        expect(t.session.hasDraft).toBe(false);
     });
 });

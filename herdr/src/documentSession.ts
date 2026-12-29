@@ -19,6 +19,15 @@ import type { DocumentFile } from "./documentFile";
 /** A pause in typing before the file is written. */
 export const AUTOSAVE_MS = 500;
 
+/**
+ * How long the page may take to hand over its text. Long, because nothing
+ * here waits on it but the write itself, and a large document on a busy
+ * machine takes seconds; giving up means writing text older than the screen.
+ */
+const FLUSH_MS = 20_000;
+/** Between asks, while the page is still loading the document it has edits to. */
+const ASK_AGAIN_MS = 100;
+
 export type SessionStatus =
     | { kind: "ok" }
     /** The file and the editor have both changed; nothing is written until the reader picks. */
@@ -61,11 +70,15 @@ export class DocumentSession {
     /** What the file held when the reader was last told about it. */
     private seen: string | null = null;
     private pageReady = false;
+    private readonly flushMs: number;
+    /** The page's last answer left out edits it is still holding. */
+    private pageOwes = false;
+    private draftKept = true;
     private work: Promise<void> = Promise.resolve();
     readonly readOnly: boolean;
 
     constructor(private readonly host: SessionHost, initial: string) {
-        this.flushes = new SaveFlushController(host.flushTimeoutMs);
+        this.flushes = new SaveFlushController(this.flushMs = host.flushTimeoutMs ?? FLUSH_MS);
         this.base = initial;
         this.text = initial;
         this.readOnly = !host.file.writable();
@@ -76,6 +89,9 @@ export class DocumentSession {
             // saved once the page is up; over anything else, both have changed.
             this.text = draft.text;
             if (draft.base !== initial) {
+                // The base stays the draft's own: the file's text is not one the
+                // reader has seen these words against, and the next draft says so.
+                this.base = draft.base ?? "";
                 this.seen = initial;
                 this.status = { kind: "conflict" };
             }
@@ -86,6 +102,8 @@ export class DocumentSession {
     }
 
     get current(): SessionStatus { return this.status; }
+    /** Whether text that could not be written is safe somewhere else. */
+    get hasDraft(): boolean { return this.draftKept; }
     get editorText(): string { return this.text; }
     get diskText(): string { return this.seen ?? this.base; }
     get dirty(): boolean { return this.text !== this.base; }
@@ -124,6 +142,7 @@ export class DocumentSession {
                 }
                 return true;
             case "flushResult":
+                this.pageOwes = message.owesEdits === true;
                 if (!this.flushes.resolveFlush(message.id, message)) {
                     this.host.post({ type: "flushAck", id: message.id, applied: false });
                 }
@@ -145,7 +164,7 @@ export class DocumentSession {
     diskChanged(): Promise<void> {
         return this.queue(async () => {
             const disk = this.host.file.read();
-            if (disk.kind === "text" && disk.text === this.base && this.status.kind !== "missing") { return; }
+            if (disk.kind === "text" && disk.text === this.base && this.status.kind === "ok") { return; }
             await this.pullFromPage();
             if (this.reconcile()) { this.saveSoon(); }
         });
@@ -176,11 +195,22 @@ export class DocumentSession {
         });
     }
 
-    /** Save what can be saved. Whatever stops a write has already kept the text as a draft. */
-    async close(): Promise<void> {
-        await this.save();
+    /**
+     * Save what can be saved, before the page goes. Whatever stops a write has
+     * already kept the text as a draft. False when the page did not hand over
+     * all it holds, so what is saved may be older than the screen.
+     */
+    async close(): Promise<boolean> {
+        const giveUp = Date.now() + this.flushMs;
+        let whole = false;
+        await this.queue(async () => {
+            while (!(whole = await this.pullFromPage()) && this.pageOwes && Date.now() < giveUp) {
+                await new Promise((resolve) => { setTimeout(resolve, ASK_AGAIN_MS); });
+            }
+            this.write();
+        });
         clearTimeout(this.timer);
-        this.flushes.failFlushes(KEY);
+        return whole;
     }
 
     // ── internals ──────────────────────────────────────────────────────────
@@ -192,15 +222,19 @@ export class DocumentSession {
         return next;
     }
 
-    private async pullFromPage(): Promise<void> {
-        if (!this.pageReady || this.readOnly) { return; }
+    /** Take the page's text. False when it did not answer, or said it holds more. */
+    private async pullFromPage(): Promise<boolean> {
+        if (!this.pageReady || this.readOnly) { return true; }
+        this.pageOwes = false;
+        let answered = false;
         const [content] = await this.flushes.flushPendingEdit(
             KEY,
             (id) => this.host.post({ type: "flushSave", id }),
-            (body) => Promise.resolve([body]),
+            (body) => { answered = true; return Promise.resolve([body]); },
             (id, applied) => this.host.post({ type: "flushAck", id, applied }),
         );
         if (content !== undefined) { this.adopt(this.frontmatter + content, false); }
+        return answered && !this.pageOwes;
     }
 
     private adopt(text: string, schedule = true): void {
@@ -221,7 +255,9 @@ export class DocumentSession {
     }
 
     private keepDraft(): void {
-        this.host.draft.save({ text: this.text, base: this.base });
+        // The disk that refused the file may refuse this too, and the reader
+        // has to hear about the first either way.
+        try { this.host.draft.save({ text: this.text, base: this.base }); this.draftKept = true; } catch { this.draftKept = false; }
     }
 
     private write(): void {
