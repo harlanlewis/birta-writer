@@ -343,9 +343,11 @@ function buildPanel(): HTMLDivElement {
     // the host binds to something that is not an editor command (a window
     // gesture, a native panel), so there is nothing for a target to withdraw.
     const printableShortcuts = hostShortcuts().filter(
-        // A command the rows above already print, with the host's chord for it, is not printed twice.
+        // A command the rows above already print, with the host's chord for it,
+        // is not printed again unless the host files it under a menu of its
+        // own, whose section would otherwise be missing keys.
         (shortcut) => shortcut.command === undefined
-            || (commandAvailable(shortcut.command) && !(shortcut.command in FIXED_COMMAND_CHORDS)),
+            || (commandAvailable(shortcut.command) && (shortcut.section !== undefined || !(shortcut.command in FIXED_COMMAND_CHORDS))),
     );
     let openSection: string | null = null;
     for (const shortcut of printableShortcuts) {

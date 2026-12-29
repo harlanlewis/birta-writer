@@ -198,6 +198,23 @@ describe("a pane", () => {
         expect([b, c].map((f) => fs.readFileSync(f, "utf8"))).toEqual(["b\n", "c typed\n"]);
     });
 
+    it("keeps a document open while its words are saved nowhere else", async () => {
+        const file = put("a.md", "a\n"); put("b.md", "b\n");
+        const p = await openPane(file);
+        fs.chmodSync(file, 0o444);
+        const drafts = path.join(dir, "s", "drafts");
+        fs.rmSync(drafts, { recursive: true, force: true });
+        fs.writeFileSync(drafts, "in the way");
+        p.typeUnposted("only here\n");
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.bar()?.text).toContain("could not be kept as a draft"));
+        await new Promise((resolve) => { setTimeout(resolve, 100); });
+        expect(p.posted.filter((m) => m.type === "init")).toHaveLength(1);
+        fs.chmodSync(file, 0o644);
+        await p.pane.close();
+        expect(fs.readFileSync(file, "utf8")).toBe("only here\n");
+    });
+
     it("shows the next document however long the last one took to save", async () => {
         const file = put("a.md", "a\n"); put("b.md", "b\n");
         const p = await openPane(file);

@@ -25,6 +25,8 @@ import { requestedLine } from "./target";
 
 /** Writes arrive as bursts of events; one look at the end of a burst is enough. */
 const DISK_EVENT_MS = 60;
+/** How long a save may hold up the next document before the reader is told why. */
+const SAY_SAVING_MS = 800;
 
 export interface PaneOptions {
     renderer: Renderer;
@@ -155,8 +157,8 @@ export class Pane {
             const last = await this.leave().catch((err: unknown) => { letGo(next.open); throw err; });
             this.show(next);
             last?.close();
-            if (left && left.session.current.kind !== "ok") {
-                this.say(`${path.basename(left.file)} has changes that were not saved. Open it again to settle them.`);
+            if (left?.session.dirty) {
+                this.say(`${path.basename(left.file)} has changes that could not be saved. A draft is kept, and opening the file again brings it back.`);
             }
         } catch (err) {
             this.say(err instanceof CannotOpen ? err.message : `Could not open ${path.basename(request.file)}.`);
@@ -216,10 +218,16 @@ export class Pane {
     private async leave(): Promise<RendererPage | null> {
         const leaving = this.document;
         if (!leaving) { return null; }
-        const whole = await leaving.session.close();
+        // Said only when it takes long enough to wonder about.
+        const waiting = setTimeout(() => { this.say(`Saving ${path.basename(leaving.file)}…`); }, SAY_SAVING_MS);
+        const whole = await leaving.session.close().finally(() => { clearTimeout(waiting); });
         if (!whole) {
             this.options.log(`${leaving.file}: the page did not hand over all its text`);
             if (!this.closing) { throw new CannotOpen(`${path.basename(leaving.file)} is still being saved. Try again in a moment.`); }
+        }
+        if (!this.closing && leaving.session.current.kind !== "ok" && !leaving.session.hasDraft) {
+            // This page is the only place those words are.
+            throw new CannotOpen("Another document was not opened, because this one could not be saved.");
         }
         letGo(leaving);
         this.document = null;
@@ -235,7 +243,10 @@ export class Pane {
         }
         const origin = JSON.stringify(this.origin);
         void open.page?.cdp("Runtime.evaluate", { expression: `location.origin === ${origin} && window.postMessage(${JSON.stringify(message)}, ${origin})` })
-            .catch((err: unknown) => this.options.log(`post ${message.type} failed: ${String(err)}`));
+            .catch((err: unknown) => {
+                this.options.log(`post ${message.type} failed: ${String(err)}`);
+                if (message.type === "flushSave") { open.session.pageLost(); }
+            });
     }
 
     private receive(open: OpenDocument, json: string): void {
@@ -373,7 +384,7 @@ export class Pane {
         switch (status.kind) {
             case "conflict":
                 return {
-                    text: "This file changed on disk, and you have changes here that are not in it. Nothing is saved until you choose.",
+                    text: `This file changed on disk, and you have changes here that are not in it. Nothing is saved until you choose.${kept ? "" : " A draft could not be kept either, so choose before you close this pane."}`,
                     actions: [
                         { id: "reload", label: "Reload from Disk" },
                         { id: "keep", label: "Keep My Changes" },

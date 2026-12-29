@@ -27,6 +27,8 @@ export const AUTOSAVE_MS = 500;
 const FLUSH_MS = 20_000;
 /** Between asks, while the page is still loading the document it has edits to. */
 const ASK_AGAIN_MS = 100;
+/** A page that keeps answering is getting there, so it gets this many times as long. */
+const ANSWERING_PATIENCE = 15;
 
 export type SessionStatus =
     | { kind: "ok" }
@@ -70,6 +72,8 @@ export class DocumentSession {
     /** What the file held when the reader was last told about it. */
     private seen: string | null = null;
     private pageReady = false;
+    /** The page let a flush time out and has said nothing since. */
+    private pageSilent = false;
     private readonly flushMs: number;
     /** The page's last answer left out edits it is still holding. */
     private pageOwes = false;
@@ -110,6 +114,7 @@ export class DocumentSession {
 
     /** Take a message from the page. False when it is not this session's to answer. */
     receive(message: ToExtensionMessage, reveal?: { line: number; column?: number }): message is SessionMessage {
+        this.pageSilent = false;
         switch (message.type) {
             case "ready": {
                 this.flushes.resetWebviewBaseline(KEY);
@@ -145,6 +150,8 @@ export class DocumentSession {
                 this.pageOwes = message.owesEdits === true;
                 if (!this.flushes.resolveFlush(message.id, message)) {
                     this.host.post({ type: "flushAck", id: message.id, applied: false });
+                    // What was put off when it went unanswered.
+                    void this.diskChanged();
                 }
                 return true;
             default:
@@ -165,7 +172,10 @@ export class DocumentSession {
         return this.queue(async () => {
             const disk = this.host.file.read();
             if (disk.kind === "text" && disk.text === this.base && this.status.kind === "ok") { return; }
-            await this.pullFromPage();
+            const whole = await this.pullFromPage();
+            // Showing the file's new text now would drop whatever the page is
+            // holding. It says so when it can, and this is asked again then.
+            if (!whole && !this.dirty && this.host.file.read().kind === "text") { return; }
             if (this.reconcile()) { this.saveSoon(); }
         });
     }
@@ -201,16 +211,21 @@ export class DocumentSession {
      * all it holds, so what is saved may be older than the screen.
      */
     async close(): Promise<boolean> {
-        const giveUp = Date.now() + this.flushMs;
         let whole = false;
         await this.queue(async () => {
-            while (!(whole = await this.pullFromPage()) && this.pageOwes && Date.now() < giveUp) {
-                await new Promise((resolve) => { setTimeout(resolve, ASK_AGAIN_MS); });
-            }
+            // The last chance, so even a page that has gone quiet is asked.
+            this.pageSilent = false;
+            whole = await this.pullFromPage();
             this.write();
         });
         clearTimeout(this.timer);
         return whole;
+    }
+
+    /** The page is gone, and whatever it held with it: stop waiting for it. */
+    pageLost(): void {
+        this.pageReady = false;
+        this.flushes.failFlushes(KEY);
     }
 
     // ── internals ──────────────────────────────────────────────────────────
@@ -222,10 +237,22 @@ export class DocumentSession {
         return next;
     }
 
-    /** Take the page's text. False when it did not answer, or said it holds more. */
+    /** Take all the page's text, waiting while it says it holds more. False when it did not hand it over. */
     private async pullFromPage(): Promise<boolean> {
-        if (!this.pageReady || this.readOnly) { return true; }
+        const giveUp = Date.now() + this.flushMs * ANSWERING_PATIENCE;
+        for (;;) {
+            if (!this.pageReady || this.readOnly) { return true; }
+            if (this.pageSilent) { return false; }
+            const answered = await this.askPage();
+            if (answered && !this.pageOwes) { return true; }
+            if (!answered || Date.now() > giveUp) { return !this.pageReady; }
+            await new Promise((resolve) => { setTimeout(resolve, ASK_AGAIN_MS); });
+        }
+    }
+
+    private async askPage(): Promise<boolean> {
         this.pageOwes = false;
+        this.pageSilent = true;
         let answered = false;
         const [content] = await this.flushes.flushPendingEdit(
             KEY,
@@ -234,7 +261,7 @@ export class DocumentSession {
             (id, applied) => this.host.post({ type: "flushAck", id, applied }),
         );
         if (content !== undefined) { this.adopt(this.frontmatter + content, false); }
-        return answered && !this.pageOwes;
+        return answered;
     }
 
     private adopt(text: string, schedule = true): void {
@@ -257,7 +284,11 @@ export class DocumentSession {
     private keepDraft(): void {
         // The disk that refused the file may refuse this too, and the reader
         // has to hear about the first either way.
-        try { this.host.draft.save({ text: this.text, base: this.base }); this.draftKept = true; } catch { this.draftKept = false; }
+        let kept = true;
+        try { this.host.draft.save({ text: this.text, base: this.base }); } catch { kept = false; }
+        const same = kept === this.draftKept;
+        this.draftKept = kept;
+        if (!same && this.status.kind !== "ok") { this.host.onStatus(this.status); }
     }
 
     private write(): void {

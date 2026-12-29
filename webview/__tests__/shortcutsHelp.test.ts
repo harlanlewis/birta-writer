@@ -187,6 +187,18 @@ describe("shortcutsHelp — the host's own keys", () => {
         expect(new Set(headings).size).toBe(headings.length);
     });
 
+    it("a formatting key the host files under its own menu should print there, and one it does not should not repeat", async () => {
+        const h = await loadHarness(true, [
+            { keys: "Mod-b", label: "Bold", command: "toggleBold", section: "Format" },
+            { keys: "Ctrl-e", label: "Inline Code", command: "toggleInlineCode" },
+        ]);
+        h.openShortcutsHelp();
+        const bySection = rowsBySection();
+        expect(bySection["Format"]).toEqual(["⌘B"]);
+        expect(bySection["This app"]).toBeUndefined();
+        expect(bySection["Formatting & history"]).toContain("⌃E");
+    });
+
     it("a host that declares nothing should add no section at all", async () => {
         // The discriminating half: without it every assertion above could be
         // describing a panel that always prints those headings.

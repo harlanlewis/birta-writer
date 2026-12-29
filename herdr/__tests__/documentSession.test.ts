@@ -298,4 +298,38 @@ describe("DocumentSession", () => {
         expect(t.session.current.kind).toBe("failed");
         expect(t.session.hasDraft).toBe(false);
     });
+
+    it("does not show the file's new text over words a silent page may be holding", async () => {
+        const t = setup("a\n", { answersFlush: false });
+        t.setDisk("agent\n");
+        const asked = t.session.diskChanged();
+        await vi.advanceTimersByTimeAsync(100);
+        await asked;
+        expect(t.posted.some((m) => m.type === "externalUpdate")).toBe(false);
+        // It answers at last, and it had been typed in.
+        t.type("mine\n");
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 200);
+        expect(t.session.current.kind).toBe("conflict");
+        expect(t.writes).toEqual([]);
+    });
+
+    it("stops waiting for a page that has gone", async () => {
+        const t = setup("a\n", { answersFlush: false, patience: 60_000 });
+        const closing = t.session.close();
+        await vi.advanceTimersByTimeAsync(0);
+        t.session.pageLost();
+        expect(await closing).toBe(true);
+    });
+
+    it("tells the reader when a draft that was kept no longer can be", async () => {
+        const t = setup("a\n");
+        t.failWrites(true);
+        t.type("ab\n");
+        await t.session.save();
+        const told = t.statuses.length;
+        t.failDrafts();
+        t.type("abc\n");
+        expect(t.statuses.length).toBe(told + 1);
+        expect(t.session.hasDraft).toBe(false);
+    });
 });
