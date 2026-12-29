@@ -8,16 +8,19 @@ import * as fs from "fs";
 import * as path from "path";
 import type { EditorCommandId } from "../../shared/editorCommands";
 import type { ToExtensionMessage, ToWebviewMessage } from "../../shared/messages";
+import type { EditorSelectionContext } from "../../shared/agentContext";
+import { buildContextBlock, buildReference } from "../../src/agentBridge/format";
 import { type AssetServer, documentRoot, startAssetServer } from "./assetServer";
-import type { BarState, Boot, FromPage, PaneTheme, ToPage } from "./bridge";
+import type { BarState, Boot, FromPage, PaneTheme, Sent, ToPage } from "./bridge";
 import { ask, claim, type Claim, type PaneReply, type PaneRequest } from "./claims";
-import { documentFile } from "./documentFile";
+import { DECLINED } from "./declined";
+import { canonical, documentFile } from "./documentFile";
 import { DocumentSession, type DraftStore, type SessionStatus } from "./documentSession";
 import type { PaneKeys } from "./keys";
-import { openWeb, resolveLink, revealFile } from "./links";
+import { linkTargets, openWeb, resolveLink, revealFile } from "./links";
 import { documentClaim, herdr, paneArguments, tabClaim } from "./opener";
 import type { PageHandlers, Renderer, RendererKey, RendererPage, RendererRoot, TerminalColors } from "./renderer";
-import { changeSettings, loadSettings, type PaneSettings, saveSettings, settingsMessages } from "./settings";
+import { bootSettings, changeSettings, loadSettings, type PaneSettings, saveSettings, settingsMessages } from "./settings";
 import { requestedLine } from "./target";
 
 /** Writes arrive as bursts of events; one look at the end of a burst is enough. */
@@ -35,7 +38,9 @@ export interface PaneOptions {
     log(line: string): void;
 }
 
+/** A document and the page that shows it. The two live and die together, so nothing one page says can reach another's file. */
 interface OpenDocument {
+    page: RendererPage;
     file: string;
     root: string;
     session: DocumentSession;
@@ -43,6 +48,8 @@ interface OpenDocument {
     reveal?: number;
     stopWatching(): void;
 }
+
+interface Loaded { open: OpenDocument; src: string; handlers: PageHandlers }
 
 /** Why a document cannot be shown, in words for the reader. */
 export class CannotOpen extends Error {}
@@ -56,25 +63,27 @@ function themeOf({ background }: TerminalColors): PaneTheme {
 
 export class Pane {
     private document: OpenDocument | null = null;
-    private page: RendererPage | null = null;
     private readonly root: RendererRoot;
     private settings: PaneSettings;
     private readonly settingsFile: string;
     private tabClaim: Claim | null = null;
     private closing: Promise<void> | null = null;
+    private work: Promise<void> = Promise.resolve();
+    private readonly origin: string;
     /** A link or a request that could not be followed, said once in the bar. */
     private notice: string | null = null;
 
     private constructor(private readonly options: PaneOptions, private readonly server: AssetServer) {
         this.settingsFile = path.join(options.stateDir, "settings.json");
         this.settings = loadSettings(this.settingsFile);
+        this.origin = new URL(server.pageUrl).origin;
         this.root = options.renderer.createRoot({
             name: "Birta Writer",
             devtools: false,
             launcher: options.launcher,
             onKey: (event) => this.onKey(event),
             onFocus: (focused) => { if (!focused) { void this.document?.session.save(); } },
-            onColors: (colors) => this.post({ type: "paneTheme", theme: themeOf(colors) }),
+            onColors: (colors) => { if (this.document) { this.post(this.document, { type: "paneTheme", theme: themeOf(colors) }); } },
             onExit: () => { void this.close(); },
         });
         // Closing the pane takes the terminal away with no warning, and the
@@ -93,7 +102,8 @@ export class Pane {
         const taken = await prepare(options, request, () => pane!);
         if ("elsewhere" in taken) { return taken; }
         pane = new Pane(options, await startAssetServer(options.modDir));
-        await pane.show(taken.file, taken.claim, request);
+        const first = pane;
+        await pane.inTurn(async () => first.show(first.load(taken.file, taken.claim, request)));
         if (options.tab) {
             pane.tabClaim = await claim(options.stateDir, tabClaim(options.tab), (next) => pane!.requested(next));
         }
@@ -102,121 +112,133 @@ export class Pane {
 
     /** Another opener asked this pane for something. */
     requested(request: PaneRequest): PaneReply {
-        void this.goTo(request);
+        void this.inTurn(() => this.goTo(request));
         return { terminal: process.env.HC_TERMINAL_ID ?? null };
     }
 
     async close(): Promise<void> {
-        this.closing ??= (async () => {
-            await this.leave();
+        this.closing ??= this.inTurn(async () => {
+            const page = await this.leave();
             this.tabClaim?.release();
             this.server.close();
             this.root.stop(0);
-            this.page?.close();
+            page?.close();
             process.exit(0);
-        })().catch((err: unknown) => { this.options.log(`close failed: ${String(err)}`); process.exit(1); });
+        }).catch((err: unknown) => { this.options.log(`close failed: ${String(err)}`); process.exit(1); });
         return this.closing;
     }
 
     // ── documents ──────────────────────────────────────────────────────────
 
+    /** One document change at a time: each leaves what the last one opened. */
+    private inTurn(run: () => Promise<void>): Promise<void> {
+        const next = this.work.then(run);
+        this.work = next.catch(() => undefined);
+        return next;
+    }
+
     private async goTo(request: PaneRequest): Promise<void> {
         try {
             if (this.document && sameFile(this.document.file, request.file)) {
                 const line = requestedLine(request, this.document.session.editorText);
-                if (line !== undefined) { this.post({ type: "scrollToLine", line }); }
+                if (line !== undefined) { this.post(this.document, { type: "scrollToLine", line }); }
                 return;
             }
             const taken = await prepare(this.options, request, () => this);
             if ("elsewhere" in taken) {
-                if (taken.elsewhere.terminal) { await herdr("pane.focus", { terminal: taken.elsewhere.terminal }); }
+                await focusElsewhere(taken.elsewhere);
                 return;
             }
-            await this.leave();
-            await this.show(taken.file, taken.claim, request);
+            const next = this.load(taken.file, taken.claim, request);
+            const last = await this.leave();
+            this.show(next);
+            last?.close();
         } catch (err) {
             this.say(err instanceof CannotOpen ? err.message : `Could not open ${path.basename(request.file)}.`);
             this.options.log(`open failed: ${String(err)}`);
         }
     }
 
-    private async show(file: string, held: Claim, request: PaneRequest): Promise<void> {
+    /** Read a document and make its page. Throws before anything on screen has changed. */
+    private load(file: string, held: Claim, request: PaneRequest): Loaded {
         const disk = documentFile(file);
         const read = disk.read();
         if (read.kind !== "text") { held.release(); throw new CannotOpen("The file changed while it was being opened."); }
-        const session = new DocumentSession({
+        const session: DocumentSession = new DocumentSession({
             file: disk,
             draft: draftStore(this.options.stateDir, file),
-            post: (message) => this.post(message),
+            post: (message) => this.post(open, message),
             onStatus: () => this.showStatus(),
         }, read.text);
-        this.notice = null;
-        this.document = {
+        const boot: Boot = {
+            isMac: process.platform === "darwin", theme: themeOf(this.root.info.colors), readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
+            settings: bootSettings(this.settings),
+        };
+        const src = `${this.server.pageUrl}?boot=${encodeURIComponent(JSON.stringify(boot))}`;
+        const handlers: PageHandlers = {
+            onOpenWindow: () => "deny",
+            onMessage: (channel, data) => {
+                const { origin, json } = (data ?? {}) as Partial<Sent>;
+                if (channel === "birta" && origin === this.origin && json && this.document === open) { this.receive(open, json); }
+            },
+        };
+        const open: OpenDocument = {
+            page: this.options.renderer.createPage({
+                ...handlers, src, preload: path.join(this.options.modDir, "preload.js"),
+                persist: false, partition: "birta-writer", size: { width: 800, height: 600 },
+                // macOS checks spelling itself. Elsewhere the engine fetches a dictionary.
+                browserWindowOptions: { webPreferences: { spellcheck: process.platform === "darwin" } },
+            }),
             file, root: documentRoot(file), session, claim: held,
             reveal: requestedLine(request, session.editorText),
             stopWatching: watch(file, () => { void session.diskChanged(); }),
         };
-        const boot: Boot = {
-            isMac: process.platform === "darwin", theme: themeOf(this.root.info.colors), readOnly: session.readOnly, shortcuts: this.options.keys.shortcuts(),
-        };
-        const url = `${this.server.pageUrl}?boot=${encodeURIComponent(JSON.stringify(boot))}`;
-        if (this.page) {
-            this.page.loadURL(url);
-        } else {
-            const handlers: PageHandlers = {
-                onOpenWindow: () => "deny",
-                onMessage: (channel, data) => { if (channel === "birta") { this.receive(String(data)); } },
-            };
-            this.page = this.options.renderer.createPage({
-                ...handlers, src: url, preload: path.join(this.options.modDir, "preload.js"),
-                persist: false, partition: "birta-writer", size: { width: 800, height: 600 },
-            });
-            this.options.renderer.show(this.root, this.page, url, handlers);
-        }
-        this.root.setResume(paneArguments({ file }, this.options.tab));
+        return { open, src, handlers };
+    }
+
+    private show({ open, src, handlers }: Loaded): void {
+        this.notice = null;
+        this.document = open;
+        this.options.renderer.show(this.root, open.page, src, handlers);
+        this.root.setResume(paneArguments({ file: open.file }, this.options.tab));
         this.showStatus();
     }
 
-    private async leave(): Promise<void> {
+    /** Save and let go of the document. Its page is the caller's to close, once something else is on screen. */
+    private async leave(): Promise<RendererPage | null> {
         const leaving = this.document;
-        if (!leaving) { return; }
+        if (!leaving) { return null; }
         await leaving.session.close();
         leaving.stopWatching();
         leaving.claim.release();
         this.document = null;
+        return leaving.page;
     }
 
     // ── the page ───────────────────────────────────────────────────────────
 
-    private post(message: ToWebviewMessage | ToPage): void {
-        if (message.type === "init" && this.document) {
-            const { file, root } = this.document;
-            const format = file.toLowerCase().endsWith(".mdx") ? "mdx" as const : "markdown" as const;
-            message = { ...message, format, documentBase: this.server.serveImages(file, root) };
+    private post(open: OpenDocument, message: ToWebviewMessage | ToPage): void {
+        if (message.type === "init") {
+            const format = open.file.toLowerCase().endsWith(".mdx") ? "mdx" as const : "markdown" as const;
+            message = { ...message, format, documentBase: this.server.serveImages(open.file, open.root) };
         }
-        this.page?.cdp("Runtime.evaluate", { expression: `window.postMessage(${JSON.stringify(message)}, location.origin)` })
+        const origin = JSON.stringify(this.origin);
+        open.page.cdp("Runtime.evaluate", { expression: `location.origin === ${origin} && window.postMessage(${JSON.stringify(message)}, ${origin})` })
             .catch((err: unknown) => this.options.log(`post ${message.type} failed: ${String(err)}`));
     }
 
-    private receive(json: string): void {
+    private receive(open: OpenDocument, json: string): void {
         const message = JSON.parse(json) as ToExtensionMessage | FromPage;
         if (message.type === "paneAction") { void this.act(message.id); return; }
-        const open = this.document;
-        if (!open) { return; }
         if (message.type === "ready") {
             open.session.receive(message, open.reveal !== undefined ? { line: open.reveal } : { line: 1 });
-            settingsMessages(this.settings).forEach((m) => this.post(m));
+            settingsMessages(this.settings).forEach((m) => this.post(open, m));
             this.showStatus();
+            // The file was read before the watch on it had begun.
+            void open.session.diskChanged();
             return;
         }
         if (open.session.receive(message)) { return; }
-        const settings = changeSettings(this.settings, message);
-        if (settings) {
-            this.settings = settings;
-            saveSettings(this.settingsFile, settings);
-            settingsMessages(settings).forEach((m) => this.post(m));
-            return;
-        }
         switch (message.type) {
             case "openUrl":
                 if (!openWeb(message.url)) { this.say("That link is not a web address, so it was not opened."); }
@@ -227,11 +249,21 @@ export class Pane {
             case "resolveLinkTarget":
                 void resolveLink(message.path, message.wiki === true, open.file, open.root).then((target) => {
                     const file = target.kind === "document" ? target.request.file : target.kind === "file" ? target.file : null;
-                    this.post({ type: "linkTargetResolved", id: message.id, resolved: file && shown(open.root, file) });
+                    this.post(open, { type: "linkTargetResolved", id: message.id, resolved: file && shown(open.root, file) });
                 });
                 return;
             case "clipboardWrite":
                 this.root.setClipboard(message.data);
+                return;
+            case "copyAgentReference":
+                this.post(open, { type: "requestEditorContext", id: "reference" });
+                return;
+            case "editorContextResult":
+                void this.copyReference(open, message.context);
+                return;
+            case "hostPrompt":
+                // A step this host has no way to draw. Saying so lets the editor tell the reader.
+                this.post(open, { type: "hostPromptResult", id: message.id, value: null, unsupported: true });
                 return;
             case "crash":
                 this.options.log(`page error: ${message.message}\n${message.stack ?? ""}`);
@@ -239,8 +271,27 @@ export class Pane {
             case "fatalParse":
                 this.options.log(`page could not read the document: ${message.error}`);
                 return;
-            default:
+            case "getLinkTargetSuggestions":
+                void linkTargets(message.query, open.file, open.root).then((items) => {
+                    this.post(open, { type: "linkTargetSuggestions", id: message.id, items });
+                });
                 return;
+            case "pickLinkTarget":
+                // Only a Herdr view can open the system's file picker, and a pane is a program.
+                this.post(open, { type: "linkTargetPicked", id: message.id, path: null });
+                this.say("To link to a file, type part of its name in the link field and pick it from the list.");
+                return;
+            case "setFontPreset": case "setFontSize": case "setContentWidth": case "setToolbarVisible":
+            case "setToolbarLayout": case "tocVisibility": case "tocWidth": case "setTocPosition":
+            case "setBlockHandles": case "setCalcAutoInsert": case "setChecklistSink": case "setNoteHighlight":
+            case "reviewGroupByType": case "setProofreadOption": case "styleAddException":
+                this.settings = changeSettings(this.settings, message);
+                saveSettings(this.settingsFile, this.settings);
+                settingsMessages(this.settings).forEach((m) => this.post(open, m));
+                return;
+            default:
+                // Compiles only while every other message has its reason there.
+                void DECLINED[message.type];
         }
     }
 
@@ -248,9 +299,18 @@ export class Pane {
         const open = this.document;
         if (!open) { return; }
         const target = await resolveLink(link, wiki, open.file, open.root);
-        if (target.kind === "document") { await this.goTo(target.request); }
+        if (target.kind === "document") { await this.inTurn(() => this.goTo(target.request)); }
         else if (target.kind === "file") { revealFile(target.file); }
         else { this.say(`Could not find ${link}.`); }
+    }
+
+    /** Where the selection is, for pasting to an agent. The path is whole, because the agent's folder is not known here. */
+    private async copyReference(open: OpenDocument, context: EditorSelectionContext | null): Promise<void> {
+        // The lines named have to be the file's own.
+        await open.session.save();
+        if (!context || open.session.dirty) { this.say("Nothing was copied, because this document is not saved."); return; }
+        this.root.setClipboard(buildContextBlock(open.file, context, open.session.editorText));
+        this.say(`Copied a reference to ${buildReference(path.basename(open.file), context)}.`);
     }
 
     private onKey(event: RendererKey): boolean | void {
@@ -265,7 +325,7 @@ export class Pane {
     }
 
     private run(command: EditorCommandId): void {
-        this.post({ type: "editorCommand", command });
+        if (this.document) { this.post(this.document, { type: "editorCommand", command }); }
     }
 
     private pressWithCmd(event: RendererKey): void {
@@ -275,8 +335,9 @@ export class Pane {
             key: event.key, modifiers: 4 | (event.mods.alt ? 1 : 0) | (event.mods.shift ? 8 : 0),
             ...(letter ? { code: /\d/.test(upper) ? `Digit${upper}` : `Key${upper}`, windowsVirtualKeyCode: upper.charCodeAt(0) } : {}),
         };
-        void this.page?.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...press })
-            .then(() => this.page?.cdp("Input.dispatchKeyEvent", { type: "keyUp", ...press }))
+        const page = this.document?.page;
+        void page?.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...press })
+            .then(() => page.cdp("Input.dispatchKeyEvent", { type: "keyUp", ...press }))
             .catch((err: unknown) => this.options.log(`key failed: ${String(err)}`));
     }
 
@@ -292,7 +353,7 @@ export class Pane {
         if (!open) { return; }
         const status = open.session.current;
         this.root.setTitle(`${path.basename(open.file)}${MARKS[status.kind]}`);
-        this.post({ type: "paneBar", bar: this.bar(status, open.session.readOnly) });
+        this.post(open, { type: "paneBar", bar: this.bar(status, open.session.readOnly) });
     }
 
     private bar(status: SessionStatus, readOnly: boolean): BarState | null {
@@ -348,6 +409,11 @@ const MARKS: Readonly<Record<SessionStatus["kind"], string>> = {
     ok: "", conflict: " (changed on disk)", missing: " (file is gone)", failed: " (not saved)",
 };
 
+/** Bring forward the pane that already has the document. */
+export async function focusElsewhere({ terminal }: PaneReply): Promise<void> {
+    if (terminal) { await herdr("pane.focus", { terminal }); }
+}
+
 async function prepare(
     options: PaneOptions, request: PaneRequest, pane: () => Pane,
 ): Promise<{ file: string; claim: Claim } | { elsewhere: PaneReply }> {
@@ -355,14 +421,14 @@ async function prepare(
     const read = documentFile(request.file).read();
     if (read.kind === "missing") { throw new CannotOpen(`${name} does not exist.`); }
     if (read.kind === "unreadable") { throw new CannotOpen(`${name}: ${read.reason}`); }
-    const file = fs.realpathSync(request.file);
+    const file = canonical(request.file);
     const held = await claim(options.stateDir, documentClaim(file), (next) => pane().requested(next));
     if (held) { return { file, claim: held }; }
     return { elsewhere: await ask(options.stateDir, documentClaim(file), { ...request, file }) ?? { terminal: null } };
 }
 
 function sameFile(a: string, b: string): boolean {
-    try { return a === fs.realpathSync(b); } catch { return false; }
+    try { return a === canonical(b); } catch { return false; }
 }
 
 function shown(root: string, file: string): string {
@@ -375,13 +441,18 @@ const keyOf = (file: string): string => crypto.createHash("sha256").update(file)
 function draftStore(stateDir: string, file: string): DraftStore {
     const dir = path.join(stateDir, "drafts");
     const draft = path.join(dir, `${keyOf(file)}.md`);
+    const over = path.join(dir, `${keyOf(file)}.base`);
+    const read = (from: string): string | null => { try { return fs.readFileSync(from, "utf8"); } catch { return null; } };
     return {
-        load: () => { try { return fs.readFileSync(draft, "utf8"); } catch { return null; } },
-        save: (text) => {
+        load: () => { const text = read(draft); return text === null ? null : { text, base: read(over) }; },
+        save: ({ text, base }) => {
             fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            // Removed first and written last, so text is never paired with a base that is not its own.
+            fs.rmSync(over, { force: true });
             fs.writeFileSync(draft, text, { mode: 0o600 });
+            if (base !== null) { fs.writeFileSync(over, base, { mode: 0o600 }); }
         },
-        clear: () => { fs.rmSync(draft, { force: true }); },
+        clear: () => { for (const kept of [draft, over]) { fs.rmSync(kept, { force: true }); } },
     };
 }
 

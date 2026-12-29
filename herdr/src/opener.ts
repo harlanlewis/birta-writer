@@ -4,8 +4,8 @@
  * here, so where a document lands is decided once.
  */
 import { execFile } from "child_process";
-import * as fs from "fs";
 import { ask, type PaneRequest } from "./claims";
+import { canonical } from "./documentFile";
 
 export type Place = "beside" | "tab" | "overlay";
 export const PLACES: readonly Place[] = ["beside", "tab", "overlay"];
@@ -35,18 +35,19 @@ function refusal(stdout: string): string | undefined {
 export const herdr = (command: string, args: Record<string, string>): Promise<string> =>
     call("herdr-app", ["do", command, ...Object.entries(args).flatMap(([name, value]) => [`--${name}`, value])]);
 
-/** Arguments that make a pane show `request`. */
+/** Arguments that make a pane show `request`. The pane is all there is to read an error in, so it stays for one. */
 export function paneArguments(request: PaneRequest, tab?: string): string[] {
     return [
+        "--stay",
         ...(tab ? ["--tab", tab] : []),
         ...(request.line !== undefined ? ["--line", String(request.line)] : []),
-        ...(request.heading !== undefined ? ["--heading", request.heading] : []),
+        ...(request.heading !== undefined ? [`--heading=${request.heading}`] : []),
         "--", request.file,
     ];
 }
 
 export async function open(stateDir: string, script: string, request: PaneRequest, from: OpenFrom): Promise<void> {
-    const file = fs.realpathSync(request.file);
+    const file = canonical(request.file);
     const wanted = { ...request, file };
     const there = await ask(stateDir, documentClaim(file), wanted)
         ?? (from.place === "beside" && from.tab ? await ask(stateDir, tabClaim(from.tab), wanted) : null);

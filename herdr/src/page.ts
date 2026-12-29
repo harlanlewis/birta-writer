@@ -15,6 +15,7 @@ const page = window as unknown as PageWindow;
 const boot = JSON.parse(new URLSearchParams(location.search).get("boot") ?? "{}") as Boot;
 
 (window as unknown as { __i18n: unknown }).__i18n = {
+    ...boot.settings,
     translations: {},
     isMac: boot.isMac,
     readOnly: boot.readOnly,

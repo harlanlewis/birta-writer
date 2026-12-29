@@ -111,11 +111,10 @@ describe("targets", () => {
 describe("settings", () => {
     it("keeps what the menus change, and survives a damaged file", () => {
         const file = path.join(dir, "s/settings.json");
-        const changed = changeSettings(loadSettings(file), { type: "setFontSize", size: 120 })!;
+        const changed = changeSettings(loadSettings(file), { type: "setFontSize", size: 120 });
         saveSettings(file, changed);
         expect(loadSettings(file)).toEqual(changed);
         fs.writeFileSync(file, '{"fontPreset": 4, "fontSize": "big"}');
         expect(loadSettings(file)).toMatchObject({ fontPreset: "sans", fontSize: 100 });
-        expect(changeSettings(changed, { type: "ready" })).toBeNull();
     });
 });

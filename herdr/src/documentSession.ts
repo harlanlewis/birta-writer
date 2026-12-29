@@ -27,12 +27,17 @@ export type SessionStatus =
     | { kind: "missing" }
     | { kind: "failed"; reason: string };
 
+/** Unsaved text, and the file's text it was typed over (null when that is not known). */
+export interface Draft { text: string; base: string | null }
+
 /** Unsaved text kept outside the file, for a pane that closes before it can be written. */
 export interface DraftStore {
-    load(): string | null;
-    save(text: string): void;
+    load(): Draft | null;
+    save(draft: Draft): void;
     clear(): void;
 }
+
+type SessionMessage = Extract<ToExtensionMessage, { type: "ready" | "update" | "frontmatterUpdate" | "flushResult" }>;
 
 export interface SessionHost {
     file: DocumentFile;
@@ -65,14 +70,16 @@ export class DocumentSession {
         this.text = initial;
         this.readOnly = !host.file.writable();
         const draft = this.readOnly ? null : host.draft.load();
-        if (draft !== null && draft !== initial) {
-            // Text from a pane that closed before it could be written. It is an
-            // edit nobody has reconciled with this file, so it is a conflict
-            // rather than something to write back.
-            this.text = draft;
-            this.seen = initial;
-            this.status = { kind: "conflict" };
-        } else if (draft !== null) {
+        if (draft && draft.text !== initial && draft.text !== draft.base) {
+            // Words from a pane that closed before it could write them. Over
+            // the text they were typed on they are an edit like any other,
+            // saved once the page is up; over anything else, both have changed.
+            this.text = draft.text;
+            if (draft.base !== initial) {
+                this.seen = initial;
+                this.status = { kind: "conflict" };
+            }
+        } else if (draft) {
             host.draft.clear();
         }
         this.frontmatter = extractFrontmatter(this.text).frontmatter;
@@ -84,7 +91,7 @@ export class DocumentSession {
     get dirty(): boolean { return this.text !== this.base; }
 
     /** Take a message from the page. False when it is not this session's to answer. */
-    receive(message: ToExtensionMessage, reveal?: { line: number; column?: number }): boolean {
+    receive(message: ToExtensionMessage, reveal?: { line: number; column?: number }): message is SessionMessage {
         switch (message.type) {
             case "ready": {
                 this.flushes.resetWebviewBaseline(KEY);
@@ -96,7 +103,8 @@ export class DocumentSession {
                     syncVersion: this.flushes.currentVersion(KEY),
                     ...(reveal ? { scrollToLine: reveal.line, scrollToColumn: reveal.column } : {}),
                 });
-                this.announce();
+                this.host.onStatus(this.status);
+                this.saveSoon();
                 return true;
             }
             case "update":
@@ -139,7 +147,7 @@ export class DocumentSession {
             const disk = this.host.file.read();
             if (disk.kind === "text" && disk.text === this.base && this.status.kind !== "missing") { return; }
             await this.pullFromPage();
-            this.reconcile();
+            if (this.reconcile()) { this.saveSoon(); }
         });
     }
 
@@ -158,7 +166,7 @@ export class DocumentSession {
             // file has moved again since, it is a new question.
             if (this.seen !== null && disk.text !== this.seen) {
                 this.seen = disk.text;
-                this.announce();
+                this.host.onStatus(this.status);
                 return;
             }
             this.base = disk.text;
@@ -168,11 +176,10 @@ export class DocumentSession {
         });
     }
 
-    /** Save what can be saved and keep the rest as a draft. The pane is going away. */
+    /** Save what can be saved. Whatever stops a write has already kept the text as a draft. */
     async close(): Promise<void> {
         await this.save();
         clearTimeout(this.timer);
-        if (this.dirty) { this.host.draft.save(this.text); }
         this.flushes.failFlushes(KEY);
     }
 
@@ -201,12 +208,20 @@ export class DocumentSession {
         this.text = text;
         if (this.status.kind !== "ok") {
             // Nothing may be written, so the draft is the only copy.
-            if (this.dirty) { this.host.draft.save(text); }
+            if (this.dirty) { this.keepDraft(); }
             return;
         }
-        if (!schedule || !this.dirty) { return; }
+        if (schedule) { this.saveSoon(); }
+    }
+
+    private saveSoon(): void {
+        if (this.status.kind !== "ok" || this.readOnly || !this.dirty) { return; }
         clearTimeout(this.timer);
         this.timer = setTimeout(() => { void this.save(); }, AUTOSAVE_MS);
+    }
+
+    private keepDraft(): void {
+        this.host.draft.save({ text: this.text, base: this.base });
     }
 
     private write(): void {
@@ -214,9 +229,12 @@ export class DocumentSession {
         if (this.readOnly || !this.dirty) { return; }
         if (!this.reconcile() || !this.dirty) { return; }
         try {
+            // Asked every time: the write replaces the file, which a file made
+            // read-only since it was opened would not itself refuse.
+            if (!this.host.file.writable()) { throw new Error("you do not have permission to change this file"); }
             this.host.file.write(this.text);
         } catch (err) {
-            this.host.draft.save(this.text);
+            this.keepDraft();
             this.setStatus({ kind: "failed", reason: err instanceof Error ? err.message : String(err) });
             return;
         }
@@ -230,7 +248,7 @@ export class DocumentSession {
         const disk = this.host.file.read();
         if (disk.kind !== "text") {
             // Unedited text too: with the file gone, this is the only copy.
-            if (!this.readOnly) { this.host.draft.save(this.text); }
+            if (!this.readOnly) { this.keepDraft(); }
             this.setStatus(disk.kind === "missing" ? { kind: "missing" } : { kind: "failed", reason: disk.reason });
             return false;
         }
@@ -251,7 +269,7 @@ export class DocumentSession {
             return true;
         }
         this.seen = disk.text;
-        this.host.draft.save(this.text);
+        this.keepDraft();
         this.setStatus({ kind: "conflict" });
         return false;
     }
@@ -281,12 +299,7 @@ export class DocumentSession {
     private setStatus(status: SessionStatus): void {
         const same = JSON.stringify(status) === JSON.stringify(this.status);
         this.status = status;
-        if (!same) { this.announce(); }
-    }
-
-    private announce(): void {
-        this.host.post({ type: "syncConflict", state: this.status.kind === "conflict" ? "conflict" : "none" });
-        this.host.onStatus(this.status);
+        if (!same) { this.host.onStatus(status); }
     }
 }
 

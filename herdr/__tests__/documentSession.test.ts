@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToWebviewMessage } from "../../shared/messages";
 import type { DiskRead } from "../src/documentFile";
-import { AUTOSAVE_MS, DocumentSession, type SessionStatus } from "../src/documentSession";
+import { AUTOSAVE_MS, DocumentSession, type Draft, type SessionStatus } from "../src/documentSession";
 
 /** A page that answers a flush with what it holds, as the real editor does. */
-function setup(initial: string, options: { draft?: string; writable?: boolean; answersFlush?: boolean } = {}) {
+function setup(initial: string, options: { draft?: Draft; writable?: boolean; answersFlush?: boolean } = {}) {
     let disk: DiskRead = { kind: "text", text: initial };
-    let draft: string | null = options.draft ?? null;
+    let draft: Draft | null = options.draft ?? null;
     let seq = 0;
     let version = 0;
     let body = "";
@@ -14,6 +14,7 @@ function setup(initial: string, options: { draft?: string; writable?: boolean; a
     const posted: ToWebviewMessage[] = [];
     const statuses: SessionStatus[] = [];
     let failWrite = false;
+    let writable = options.writable ?? true;
     const session: DocumentSession = new DocumentSession({
         file: {
             read: () => disk,
@@ -22,7 +23,7 @@ function setup(initial: string, options: { draft?: string; writable?: boolean; a
                 writes.push(text);
                 disk = { kind: "text", text };
             },
-            writable: () => options.writable ?? true,
+            writable: () => writable,
         },
         draft: { load: () => draft, save: (t) => { draft = t; }, clear: () => { draft = null; } },
         flushTimeoutMs: 50,
@@ -39,7 +40,7 @@ function setup(initial: string, options: { draft?: string; writable?: boolean; a
     return {
         session, writes, posted, statuses,
         body: () => body,
-        draft: () => draft,
+        draft: () => draft && draft.text,
         /** Typed and posted. */
         type: (text: string) => {
             body = text;
@@ -49,6 +50,7 @@ function setup(initial: string, options: { draft?: string; writable?: boolean; a
         typeUnposted: (text: string) => { body = text; },
         staleUpdate: (text: string, base: number) => session.receive({ type: "update", content: text, baseSyncVersion: base, seq: ++seq }),
         setDisk: (d: DiskRead | string) => { disk = typeof d === "string" ? { kind: "text", text: d } : d; },
+        setWritable: (v: boolean) => { writable = v; },
         failWrites: (v: boolean) => { failWrite = v; },
     };
 }
@@ -186,8 +188,8 @@ describe("DocumentSession", () => {
         expect(t.draft()).toBeNull();
     });
 
-    it("offers a leftover draft as a conflict rather than writing it", async () => {
-        const t = setup("a\n", { draft: "a draft\n" });
+    it("asks about a leftover draft when the file has changed since", async () => {
+        const t = setup("a\n", { draft: { text: "a draft\n", base: "older\n" } });
         expect(t.body()).toBe("a draft\n");
         expect(t.session.current.kind).toBe("conflict");
         await t.session.save();
@@ -202,5 +204,64 @@ describe("DocumentSession", () => {
         await t.session.close();
         expect(t.writes).toEqual([]);
         expect(t.draft()).toBeNull();
+    });
+
+    it("saves a leftover draft over the text it was typed on", async () => {
+        const t = setup("a\n", { draft: { text: "ab\n", base: "a\n" } });
+        expect(t.body()).toBe("ab\n");
+        expect(t.session.current.kind).toBe("ok");
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.writes).toEqual(["ab\n"]);
+        expect(t.draft()).toBeNull();
+    });
+
+    it("does not offer the old text of a file nobody edited here", async () => {
+        const t = setup("a\n");
+        t.setDisk({ kind: "missing" });
+        await t.session.diskChanged();
+        await t.session.close();
+        const again = setup("new\n", { draft: { text: "a\n", base: "a\n" } });
+        expect(again.session.current.kind).toBe("ok");
+        expect(again.body()).toBe("new\n");
+        expect(again.draft()).toBeNull();
+    });
+
+    it("saves what was typed while the file was gone, once it is back", async () => {
+        const t = setup("a\n");
+        t.setDisk({ kind: "missing" });
+        await t.session.diskChanged();
+        t.type("ab\n");
+        t.setDisk("a\n");
+        await t.session.diskChanged();
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.writes).toEqual(["ab\n"]);
+    });
+
+    it("does not write a file made read-only since it was opened", async () => {
+        const t = setup("a\n");
+        t.setWritable(false);
+        t.type("ab\n");
+        await t.session.save();
+        expect(t.writes).toEqual([]);
+        expect(t.session.current.kind).toBe("failed");
+        expect(t.draft()).toBe("ab\n");
+    });
+
+    it("keeps a draft of words typed during a conflict", async () => {
+        const t = setup("a\n");
+        t.type("ab\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        t.type("abc\n");
+        expect(t.draft()).toBe("abc\n");
+    });
+
+    it("takes the newest of two updates that arrive out of order, and a frontmatter edit", async () => {
+        const t = setup("---\nt: 1\n---\n\na\n");
+        t.session.receive({ type: "update", content: "new\n", baseSyncVersion: 0, seq: 5 });
+        t.session.receive({ type: "update", content: "old\n", baseSyncVersion: 0, seq: 4 });
+        expect(t.session.editorText).toContain("new");
+        t.session.receive({ type: "frontmatterUpdate", frontmatter: "---\nt: 2\n---\n\n", baseSyncVersion: 0 });
+        expect(t.session.editorText).toBe("---\nt: 2\n---\n\nnew\n");
     });
 });

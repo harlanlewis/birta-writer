@@ -1,9 +1,11 @@
+import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToPage } from "../src/bridge";
 import { ask } from "../src/claims";
+import { AUTOSAVE_MS } from "../src/documentSession";
 import { PaneKeys } from "../src/keys";
 import { documentClaim } from "../src/opener";
 import { Pane } from "../src/pane";
@@ -25,46 +27,65 @@ afterEach(() => {
 const put = (name: string, text: string): string => { fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
 
 /** A page that holds text and answers a flush, over the calls a pane makes of the renderer. */
-async function openPane(file: string) {
+async function openPane(file: string, beforeReady = (): void => undefined) {
     const posted: Posted[] = [];
     const loaded: string[] = [];
     let body = "", version = 0, seq = 0, title = "";
     let handlers!: PageHandlers;
     let onColors!: (colors: { background: number[] }) => void;
+    let onFocus!: (focused: boolean) => void;
     let onKey!: (event: RendererKey) => boolean | void;
-    const send = (message: unknown): void => handlers.onMessage("birta", JSON.stringify(message));
+    let elsewhere: string | null = null;
+    let origin = "", clipboard = "", pages = 0;
+    const closed: number[] = [];
+    const cdpKeys: Record<string, unknown>[] = [];
+    const say = (to: PageHandlers, from: string, message: unknown): void => to.onMessage("birta", { origin: from, json: JSON.stringify(message) });
+    const send = (message: unknown): void => say(handlers, origin, message);
     const renderer: Renderer = {
         createRoot: (options) => {
             onKey = options.onKey;
             onColors = options.onColors;
-            return { info: { colors: { background: [16, 16, 16] } }, render: () => undefined, setTitle: (t) => { title = t; }, setClipboard: () => undefined, setResume: () => undefined, stop: () => undefined };
+            onFocus = options.onFocus;
+            return { info: { colors: { background: [16, 16, 16] } }, render: () => undefined, setTitle: (t) => { title = t; }, setClipboard: (t) => { clipboard = t; }, setResume: () => undefined, stop: () => undefined };
         },
         createPage: (options) => {
+            const own = options, id = ++pages;
             handlers = options;
+            origin = new URL(options.src).origin;
+            seq = 0;
             loaded.push(options.src);
+            // The first page's "ready" is sent by hand, once the pane is up.
+            if (id > 1) { setTimeout(() => say(own, origin, { type: "ready" }), 0); }
             return {
-                cdp: (_method, params) => {
-                    const source = String(params?.expression ?? "");
-                    const message = JSON.parse(source.slice("window.postMessage(".length, source.lastIndexOf(", location.origin)"))) as Posted;
-                    posted.push(message);
-                    if (message.type === "init" || message.type === "externalUpdate") { body = String(message.content); version = Number(message.syncVersion); }
-                    if (message.type === "flushSave") { send({ type: "flushResult", id: message.id, content: body, baseSyncVersion: version, seq: ++seq }); }
+                cdp: (method, params) => {
+                    if (method !== "Runtime.evaluate") { cdpKeys.push(params ?? {}); return Promise.resolve({}); }
+                    const window = { postMessage: (message: Posted) => {
+                        posted.push(message);
+                        if (message.type === "init" || message.type === "externalUpdate") { body = String(message.content); version = Number(message.syncVersion); }
+                        if (message.type === "flushSave") { say(own, origin, { type: "flushResult", id: message.id, content: body, baseSyncVersion: version, seq: ++seq }); }
+                    } };
+                    new Function("window", "location", String(params?.expression))(window, { origin: elsewhere ?? origin });
                     return Promise.resolve({});
                 },
-                loadURL: (url) => { loaded.push(url); setTimeout(() => send({ type: "ready" }), 0); },
-                close: () => undefined,
+                close: () => { closed.push(id); },
             };
         },
         show: () => undefined,
     };
     const started = await Pane.start({
-        renderer, modDir: dir, stateDir: path.join(dir, "s"), keys: new PaneKeys([], new Set(), true),
+        renderer, modDir: dir, stateDir: path.join(dir, "s"), keys: new PaneKeys([], new Set(["cmd+b"]), true),
         launcher: { pid: 1, command: [], cwd: dir }, log: () => undefined,
     }, { file });
     if (!("pane" in started)) { throw new Error("already open"); }
+    beforeReady();
     send({ type: "ready" });
     return {
-        pane: started.pane, posted, loaded, send,
+        pane: started.pane, posted, loaded, send, closed, cdpKeys,
+        handlers: () => handlers,
+        /** The page has gone to another site. */
+        navigate: (to: string) => { elsewhere = to; },
+        clipboard: () => clipboard,
+        blur: () => onFocus(false),
         title: () => title,
         colors: (background: number[]) => onColors({ background }),
         key: (key: string, mods: Partial<RendererKey["mods"]>) =>
@@ -141,6 +162,145 @@ describe("a pane", () => {
             expect(p.key("s", { [mod]: true })).toBe(true);
             await vi.waitFor(() => expect(fs.readFileSync(file, "utf8")).toBe(`${mod}\n`));
         }
+        await p.pane.close();
+    });
+
+    it("never lets the page of one document reach the file of another", async () => {
+        const file = put("a.md", "a\n"); const next = put("b.md", "b\n");
+        const p = await openPane(file);
+        const first = p.handlers();
+        const origin = new URL(p.loaded[0]).origin;
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.title()).toBe("b.md"));
+        first.onMessage("birta", { origin, json: JSON.stringify({ type: "update", content: "a typed\n", baseSyncVersion: 0, seq: 1 }) });
+        // Past the pause that would have saved it.
+        await new Promise((resolve) => { setTimeout(resolve, AUTOSAVE_MS + 100); });
+        await p.pane.close();
+        expect([file, next].map((f) => fs.readFileSync(f, "utf8"))).toEqual(["a\n", "b\n"]);
+        expect(p.closed[0]).toBe(1);
+    });
+
+    it("answers two opens at once in order, and lets go of the one in between", async () => {
+        const p = await openPane(put("a.md", "a\n"));
+        const b = put("b.md", "b\n"), c = put("c.md", "c\n");
+        p.pane.requested({ file: b });
+        p.pane.requested({ file: c });
+        await vi.waitFor(() => expect(p.title()).toBe("c.md"));
+        expect(await ask(path.join(dir, "s"), documentClaim(b), { file: b })).toBeNull();
+        p.type("c typed\n");
+        await p.pane.close();
+        expect([b, c].map((f) => fs.readFileSync(f, "utf8"))).toEqual(["b\n", "c typed\n"]);
+    });
+
+    it("tells a page from anywhere else nothing, and takes nothing from it", async () => {
+        const file = put("a.md", "secret\n");
+        const p = await openPane(file);
+        p.navigate("https://example.com");
+        const before = p.posted.length;
+        for (const origin of ["https://example.com", "null", undefined]) {
+            p.handlers().onMessage("birta", { origin, json: JSON.stringify({ type: "ready" }) });
+            p.handlers().onMessage("birta", { origin, json: JSON.stringify({ type: "update", content: "x\n", baseSyncVersion: 0, seq: 99 }) });
+        }
+        p.colors([0, 0, 0]);
+        expect(p.posted).toHaveLength(before);
+        await p.pane.close();
+        expect(fs.readFileSync(file, "utf8")).toBe("secret\n");
+    }, 10_000);
+
+    it("follows a change made by another program", async () => {
+        const file = put("a.md", "a\n");
+        const p = await openPane(file);
+        // Written again until it is seen: the system starts a watch in its own time.
+        let written = 0;
+        await vi.waitFor(() => {
+            fs.writeFileSync(file, `agent ${++written}\n`);
+            expect(p.posted.some((m) => m.type === "externalUpdate" && String(m.content).startsWith("agent"))).toBe(true);
+        }, { timeout: 8000, interval: 200 });
+        await p.pane.close();
+    }, 10_000);
+
+    it("notices a change made while the document was being opened", async () => {
+        const file = put("a.md", "a\n");
+        const p = await openPane(file, () => fs.writeFileSync(file, "agent\n"));
+        await vi.waitFor(() => expect(p.posted.at(-1)).toMatchObject({ type: "externalUpdate", content: "agent\n" }));
+        await p.pane.close();
+    });
+
+    it("saves when it loses focus", async () => {
+        const file = put("a.md", "a\n");
+        const p = await openPane(file);
+        p.typeUnposted("left\n");
+        p.blur();
+        await vi.waitFor(() => expect(fs.readFileSync(file, "utf8")).toBe("left\n"), 400);
+        await p.pane.close();
+    });
+
+    it("gives back words that could not be saved, and saves them when nothing else has changed", async () => {
+        const file = put("a.md", "a\n");
+        const first = await openPane(file);
+        fs.chmodSync(file, 0o444);
+        first.type("mine\n");
+        await vi.waitFor(() => expect(first.bar()?.text).toContain("do not have permission"));
+        await first.pane.close();
+        expect(fs.readFileSync(file, "utf8")).toBe("a\n");
+        fs.chmodSync(file, 0o644);
+        const again = await openPane(file);
+        expect(again.posted.find((m) => m.type === "init")).toMatchObject({ content: "mine\n" });
+        expect(again.bar()).toBeNull();
+        await vi.waitFor(() => expect(fs.readFileSync(file, "utf8")).toBe("mine\n"), 3000);
+        await again.pane.close();
+        expect(fs.readdirSync(path.join(dir, "s", "drafts"))).toEqual([]);
+    });
+
+    it("copies text, a reference with its lines, and says it cannot draw a prompt", async () => {
+        const file = put("a.md", "one\ntwo\n");
+        const p = await openPane(file);
+        p.send({ type: "clipboardWrite", data: "words" });
+        expect(p.clipboard()).toBe("words");
+        p.send({ type: "copyAgentReference" });
+        const { id } = p.posted.find((m) => m.type === "requestEditorContext")!;
+        const at = { line: 2, column: 0 };
+        p.send({ type: "editorContextResult", id, context: { selections: [{ anchor: at, active: { line: 2, column: 3 }, text: "two" }], primary: 0, isEmpty: false } });
+        await vi.waitFor(() => expect(p.clipboard()).toBe(`${file}#L2\n\n\`\`\`markdown\ntwo\n\`\`\``));
+        expect(p.bar()?.text).toContain("a.md#L2");
+        p.send({ type: "hostPrompt", id: "h", step: { kind: "input", title: "", prompt: "" } });
+        expect(p.posted.at(-1)).toEqual({ type: "hostPromptResult", id: "h", value: null, unsupported: true });
+        await p.pane.close();
+    });
+
+    it("gives the page its images' address, and a Ctrl press as the Cmd one Herdr keeps", async () => {
+        const p = await openPane(put("a.md", "a\n"));
+        expect(p.posted.find((m) => m.type === "init")).toHaveProperty("documentBase.url");
+        expect(p.key("b", { ctrl: true })).toBe(true);
+        await vi.waitFor(() => expect(p.cdpKeys.map((k) => [k.type, k.key, k.modifiers])).toEqual([["rawKeyDown", "b", 4], ["keyUp", "b", 4]]));
+        await p.pane.close();
+    });
+
+    it("remembers a menu setting for the next document", async () => {
+        const p = await openPane(put("a.md", "a\n"));
+        p.send({ type: "setToolbarVisible", visible: false });
+        put("b.md", "b\n");
+        p.send({ type: "openFile", path: "b.md" });
+        await vi.waitFor(() => expect(p.loaded).toHaveLength(2));
+        const boot = JSON.parse(new URL(p.loaded[1]).searchParams.get("boot")!) as { settings: { toolbar: unknown } };
+        expect(boot.settings.toolbar).toMatchObject({ visible: false });
+        await p.pane.close();
+    });
+
+    it("says a file it may not write is read-only", async () => {
+        const file = put("a.md", "a\n");
+        fs.chmodSync(file, 0o444);
+        const p = await openPane(file);
+        expect(p.bar()?.text).toContain("Read-only");
+        await p.pane.close();
+    });
+
+    it("offers the repository's files to a link field", async () => {
+        execFileSync("git", ["init", "-q", dir]);
+        const p = await openPane(put("a.md", "a\n"));
+        put("notes.md", "n\n");
+        p.send({ type: "getLinkTargetSuggestions", id: "q", query: "note" });
+        await vi.waitFor(() => expect(p.posted.at(-1)).toEqual({ type: "linkTargetSuggestions", id: "q", items: [{ relative: "notes.md", rootRelative: "/notes.md" }] }));
         await p.pane.close();
     });
 });

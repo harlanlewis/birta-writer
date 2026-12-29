@@ -14,7 +14,7 @@ unzip birta-writer-herdr-*.zip -d ~/.config/herdr-app/mods
 
 The first document you open asks before it downloads anything. The pane draws with a small browser engine, [pixel](https://github.com/zenbu-labs/terminal-browser), which comes from `registry.npmjs.org` and `github.com` and takes a few hundred megabytes of disk. Both downloads are checked against hashes that ship with the mod (`runtime/`). It goes in `~/.local/share/birta-writer-herdr`.
 
-To remove the mod, delete `~/.config/herdr-app/mods/birta-writer`, `~/.local/share/birta-writer-herdr` and `~/.local/state/birta-writer-herdr`.
+To remove the mod, delete `~/.config/herdr-app/mods/birta-writer`, `~/.local/share/birta-writer-herdr` and `~/.local/state/birta-writer-herdr`. The browser engine's download is also kept in `~/.cache/pixel`, which other programs that use pixel share.
 
 ## Open a document
 
@@ -28,13 +28,13 @@ A document opens beside the pane you came from, and the next one you open from t
 
 It saves half a second after you stop typing, when the pane loses focus, on Cmd+S or Ctrl+S, and when the pane closes. It writes only what you changed, and a file you only read is never written.
 
-When something else changes the file, an agent for instance, the pane follows. If you had unsaved changes as well, nothing is saved until you choose between them: Reload from Disk, Keep My Changes, or Compare, which shows the difference in a pane below. Your version is also kept in `~/.local/state/birta-writer-herdr/drafts` until you do.
+When something else changes the file, an agent for instance, the pane follows. If you had unsaved changes as well, nothing is saved until you choose between them: Reload from Disk, Keep My Changes, or Compare, which shows the difference in a pane below. Your version is also kept in `~/.local/state/birta-writer-herdr/drafts` until you do. Close the pane without choosing, and the next open asks again.
 
 Images stored with the document are shown. Images on the web are not, because the pane makes no requests of its own.
 
 ## Keys
 
-The editor's own shortcuts work; the gear menu lists them. Herdr takes some Cmd shortcuts for itself before a pane can see them, Cmd+B among them. For each one it takes, the same shortcut with Ctrl does the job here, and the menus show that one. To give a shortcut back to the pane, set it to `"terminal"` in the `terminal` section of Herdr's `keys.json`.
+The editor's own shortcuts work; the gear menu lists them. What you set in that menu and in the toolbar holds for every document you open here. Herdr takes some Cmd shortcuts for itself before a pane can see them, Cmd+B among them. For each one it takes, the same shortcut with Ctrl does the job here, and the menus show that one. To give a shortcut back to the pane, set it to `"terminal"` in the `terminal` section of Herdr's `keys.json`.
 
 ## Open documents from your own mod
 

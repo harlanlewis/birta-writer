@@ -3,7 +3,11 @@ import { execFile } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { isDocumentPath } from "../../shared/documentExtensions";
+import { isLocalPathQuery, rankLinkTargets } from "../../shared/linkTargetSuggest";
+import type { LinkTargetSuggestionItem } from "../../shared/messages";
+import { SAFE_URL_SCHEMES } from "../../shared/safeUrl";
 import { type ResolveContext, type ResolverIo, resolveLinkPath, resolveWikiTarget } from "../../src/utils/linkResolver";
+import { buildLinkTargetItems } from "../../src/utils/linkTargetSuggestions";
 import type { PaneRequest } from "./claims";
 
 export type LinkTarget =
@@ -43,13 +47,17 @@ export async function resolveLink(link: string, wiki: boolean, document: string,
     };
 }
 
-const WEB_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:"]);
+/** The files a link field offers for what has been typed. */
+export async function linkTargets(query: string, document: string, root: string): Promise<LinkTargetSuggestionItem[]> {
+    if (query.trim() !== "" && !isLocalPathQuery(query)) { return []; }
+    return rankLinkTargets(buildLinkTargetItems(await resolverFor(root).getFileIndex(), document, root), query);
+}
 
 /** Hand a web address to the browser. Any other scheme could start a program, so it is refused. */
 export function openWeb(url: string): boolean {
     let scheme: string;
     try { scheme = new URL(url).protocol; } catch { return false; }
-    if (!WEB_SCHEMES.has(scheme)) { return false; }
+    if (!SAFE_URL_SCHEMES.has(scheme)) { return false; }
     execFile(process.platform === "darwin" ? "open" : "xdg-open", [url], () => undefined);
     return true;
 }

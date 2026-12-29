@@ -27,8 +27,12 @@ export interface DocumentFile {
     read(): DiskRead;
     /** Replace the file's text. Throws when it cannot. */
     write(text: string): void;
+    /** Whether a write would be allowed now. */
     writable(): boolean;
 }
+
+/** The file's one name: links followed, and spelled as the disk has it, which is how change events spell it. */
+export const canonical = (file: string): string => fs.realpathSync.native(file);
 
 export function documentFile(file: string): DocumentFile {
     return {

@@ -8,19 +8,28 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { promises } from "readline";
 import { parseArgs } from "util";
 import { HOLDER_ENV, holdTerminal } from "./holder";
 import { ensureRuntime } from "./install";
 import { type EditorKey, PaneKeys, takenChords } from "./keys";
 import { open, type Place, PLACES } from "./opener";
-import { CannotOpen, Pane } from "./pane";
+import { CannotOpen, focusElsewhere, Pane } from "./pane";
 import { loadRenderer } from "./renderer";
 import { parseTarget } from "./target";
 
 const home = os.homedir();
 const stateDir = path.join(process.env.XDG_STATE_HOME ?? path.join(home, ".local", "state"), "birta-writer-herdr");
 const dataDir = path.join(process.env.XDG_DATA_HOME ?? path.join(home, ".local", "share"), "birta-writer-herdr");
-const herdrHome = process.env.HERDR_APP_HOME ?? path.join(home, ".config", "herdr-app");
+/**
+ * The Herdr this copy of the mod is installed in: `<home>/mods/<name>`. A pane
+ * is not told, and `herdr-app` asks the default window unless it is, so a
+ * second Herdr's panes would otherwise open things in the first one. Set in
+ * the environment because every program started from here has to agree.
+ */
+const mods = path.dirname(__dirname);
+const herdrHome = process.env.HERDR_APP_HOME ??= path.basename(mods) === "mods"
+    ? path.dirname(mods) : path.join(home, ".config", "herdr-app");
 
 function readJson(file: string): unknown {
     try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -54,6 +63,7 @@ async function main(): Promise<void> {
         options: {
             open: { type: "boolean" }, place: { type: "string", default: "beside" },
             pane: { type: "string" }, tab: { type: "string" }, line: { type: "string" }, heading: { type: "string" },
+            stay: { type: "boolean" },
         },
     });
     if (positionals.length !== 1) { throw new CannotOpen("Usage: birta-pane [--open] [--place beside|tab|overlay] <file>[:line]"); }
@@ -75,6 +85,7 @@ async function main(): Promise<void> {
         // Asked here, where the terminal still reads and prints as one.
         process.env[RUNTIME_ENV] ??= await ensureRuntime(dataDir, path.join(__dirname, "runtime"));
         const code = await holdTerminal(__filename, process.argv.slice(2), fs.openSync(logFile, "a", 0o600));
+        if (code !== 0) { await stayForReader(); }
         process.exit(code);
     }
 
@@ -88,12 +99,22 @@ async function main(): Promise<void> {
     }, request);
     if ("elsewhere" in started) {
         tell(`${path.basename(request.file)} is already open in another pane.`);
+        await focusElsewhere(started.elsewhere);
         process.exit(0);
     }
 }
 
-main().catch((err: unknown) => {
+/** A pane Herdr opened closes with its program, and would take the reason with it. */
+async function stayForReader(): Promise<void> {
+    if (!process.argv.includes("--stay") || process.env[HOLDER_ENV] || !process.stdin.isTTY) { return; }
+    const prompt = promises.createInterface({ input: process.stdin, output: process.stdout });
+    await prompt.question("Press Return to close this pane. ");
+    prompt.close();
+}
+
+main().catch(async (err: unknown) => {
     if (!(err instanceof CannotOpen)) { log(String((err as Error)?.stack ?? err)); }
     tell(err instanceof Error ? err.message : String(err));
+    await stayForReader();
     process.exit(1);
 });

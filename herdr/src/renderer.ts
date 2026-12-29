@@ -15,7 +15,6 @@ export interface RendererKey {
 /** A page of the browser engine, which goes on running when the terminal that showed it is gone. */
 export interface RendererPage {
     cdp(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
-    loadURL(url: string): void;
     close(): void;
 }
 
@@ -40,6 +39,7 @@ interface Pixel {
     WebView: unknown;
     createPage(options: PageHandlers & {
         src: string; preload: string; partition: string; persist: boolean; size: { width: number; height: number };
+        browserWindowOptions: { webPreferences: { spellcheck: boolean } };
     }): RendererPage;
     createRoot(options: {
         name: string;
@@ -54,7 +54,7 @@ interface Pixel {
 }
 
 export interface Renderer extends Pick<Pixel, "createPage" | "createRoot"> {
-    /** Fill `root` with `page`. */
+    /** Fill `root` with `page`, in place of any page it showed. */
     show(root: RendererRoot, page: RendererPage, src: string, handlers: PageHandlers): void;
 }
 
@@ -68,9 +68,14 @@ export function loadRenderer(runtimeDir: string): Renderer {
     const load = createRequire(path.join(runtimeDir, "package.json"));
     const { createPage, createRoot, WebView } = load("@zenbu-labs/pixel") as Pixel;
     const { createElement } = load("react") as { createElement(type: unknown, props: Record<string, unknown>): unknown };
+    let shown = 0;
     return {
         createPage, createRoot,
         show: (root, page, src, handlers) => root.render(createElement(WebView, {
+            // A view keeps the page it was made with, so each page gets its own.
+            key: ++shown,
+            // The renderer's own menu is a browser's: back, reload, open link.
+            onContextMenu: () => undefined,
             ...handlers, page, src, autoFocus: true, style: { width: "100%", height: "100%" },
         })),
     };

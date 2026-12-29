@@ -7,7 +7,7 @@ beforeEach(async () => {
     vi.resetModules();
     sent.length = 0;
     document.body.innerHTML = '<div id="pane-bar" hidden></div>';
-    history.replaceState(null, "", `?boot=${encodeURIComponent(JSON.stringify({ isMac: true, theme: { dark: true, background: "rgb(16 16 16)" }, readOnly: true, shortcuts: [] }))}`);
+    history.replaceState(null, "", `?boot=${encodeURIComponent(JSON.stringify({ isMac: true, theme: { dark: true, background: "rgb(16 16 16)" }, readOnly: true, shortcuts: [], settings: { tocVisibility: "hidden" } }))}`);
     Object.assign(window, {
         birtaPane: { post: (json: string) => sent.push(JSON.parse(json)) },
     });
@@ -20,6 +20,7 @@ describe("the page's own script", () => {
     it("boots the editor with what the pane decided", () => {
         const boot = (window as unknown as { __i18n: { readOnly: boolean; host: { capabilities: string[] } } }).__i18n;
         expect(boot.readOnly).toBe(true);
+        expect(boot).toMatchObject({ tocVisibility: "hidden" });
         expect(boot.host.capabilities).toEqual(["toc", "contentMeasure"]);
     });
 

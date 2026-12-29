@@ -49,7 +49,7 @@ The Appearance pane's Browse Open VSX… searches the Eclipse Foundation's regis
 
 The mod in `herdr/` draws with a browser engine it does not ship. The first document opened names the two hosts, `registry.npmjs.org` and `github.com`, and the size, and downloads only on a yes. The requests name package versions and nothing about the person or the document. `herdr/runtime` commits the lockfile and the engine's hashes, and an archive that does not match is refused (`herdr/src/install.ts`).
 
-After that the pane makes no request of its own. Its page runs under a policy that admits only its own loopback server (`herdr/src/assetServer.ts`), so an image on the web is not fetched, and a followed web link is handed to the system browser, which is rung 0b.
+After that the pane makes no request of its own. Its page runs under a policy that admits only its own loopback server (`herdr/src/assetServer.ts`), so an image on the web is not fetched, a pasted address stays as pasted, the engine's spelling check is off where it would download a dictionary (everywhere but macOS), and a followed web link is handed to the system browser, which is rung 0b.
 
 ### The Mac app updating itself: a rung of its own, on by default, and unattended
 

@@ -65,7 +65,7 @@ export async function ensureRuntime(dataDir: string, pinned: string): Promise<st
  * checks its download with a list served from the same place as the download;
  * given this mirror, the list is ours and only the archive is theirs.
  */
-async function installEngine(folder: string): Promise<void> {
+export async function installEngine(folder: string): Promise<void> {
     const pixel = path.join(folder, PIXEL);
     const { config } = JSON.parse(fs.readFileSync(path.join(pixel, "package.json"), "utf8")) as { config: { electron: string } };
     const release = `https://github.com/zenbu-labs/terminal-browser/releases/download/electron-v${config.electron}`;

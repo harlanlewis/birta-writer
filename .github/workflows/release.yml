@@ -285,9 +285,11 @@ jobs:
           cd releases
           sha256sum *.vsix *.zip | tee SHA256SUMS.txt
           vsix=$(echo *.vsix)
+          mod=$(echo *.zip)
           {
-            printf '\n---\n\n### Verifying this release\n\n'
-            printf 'This release carries a signed build-provenance attestation. To confirm the `.vsix` was built by this repository from this commit:\n\n'
+            printf '\n---\n\n`%s` is the Herdr mod, which opens Markdown in a [Herdr](https://herdr.dev) pane. [How to install it](https://github.com/%s/blob/main/herdr/README.md).\n' "$mod" "$GITHUB_REPOSITORY"
+            printf '\n### Verifying this release\n\n'
+            printf 'This release carries a signed build-provenance attestation. To confirm a file was built by this repository from this commit, the `.vsix` for example:\n\n'
             printf '```\ngh attestation verify %s --repo %s\n```\n\n' "$vsix" "$GITHUB_REPOSITORY"
             printf 'SHA-256:\n\n```\n%s\n```\n' "$(cat SHA256SUMS.txt)"
           } >> ../RELEASE_NOTES.md

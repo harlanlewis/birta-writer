@@ -2,6 +2,7 @@ import * as path from "path";
 import { IMAGE_EXTENSIONS } from "../shared/imageExtensions";
 import * as vscode from "vscode";
 import { computeReplaceRange } from "../shared/textEdit";
+import { SAFE_URL_SCHEMES } from "../shared/safeUrl";
 import { DOCUMENT_EXT_REGEX } from "../shared/documentExtensions";
 import { saveImageLocally } from "./utils/imageService";
 import { computeLineMap, sourceLineCount } from "../shared/lineMap";
@@ -57,13 +58,6 @@ import { normalizeBlockHandlesMode } from "../shared/blockHandles";
 import { normalizeTocVisibility } from "../shared/tocVisibility";
 import { acknowledgeSeen, unreadNow } from "./whatsNew";
 import { saveHtmlExport } from "./htmlExport";
-
-/**
- * Allowlist of URL schemes permitted to open in the user's default browser.
- * Blocks schemes a malicious document could abuse (file:/vscode:/command:/javascript:),
- * which trigger local file access or command execution rather than harmless external navigation.
- */
-const SAFE_URL_SCHEMES = new Set(["http:", "https:", "mailto:"]);
 
 /**
  * File extensions this editor can open, and the set a clicked link routes
