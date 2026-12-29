@@ -139,6 +139,33 @@ describe("webview external sync (cursor-preserving inbound diff)", () => {
         expect(postedUpdates()).toEqual([]);
     });
 
+    describe("in a document longer than the diff matches block by block", () => {
+        const lines = (n: number, from = 0): string => Array.from({ length: n }, (_, i) => `Paragraph ${from + i}.\n\n`).join("");
+        const long = `# Title\n\n${lines(300)}Caret here.\n\n## Part\n\n## Part\n\n${lines(300, 300)}`;
+
+        it.each([
+            ["added at the end", `${long}An agent's line.\n`, 0],
+            ["added at the start", `An agent's line.\n\n${long}`, "An agent's line.".length + 2],
+            ["removed after the caret", long.replace("Paragraph 400.\n\n", ""), 0],
+            ["changed before the caret", long.replace("Paragraph 100.", "Paragraph 100, longer."), ", longer".length],
+            ["changed in a heading after the caret", long.replace("## Part\n", "## Piece\n"), 0],
+        ])("the caret should stay with its text when a line is %s", async (_what, next, moved) => {
+            expect(syncExternalContent(long)).toBe(true);
+            await vi.advanceTimersByTimeAsync(600);
+            const v = view(editor);
+            expect(v.state.doc.childCount).toBeGreaterThan(500);
+            const caret = posAfterText(v, "Caret here.") - 3;
+            v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, caret)));
+
+            expect(syncExternalContent(next)).toBe(true);
+            await vi.advanceTimersByTimeAsync(600);
+
+            const after = view(editor).state;
+            expect(after.selection.from).toBe(caret + moved);
+            expect(after.selection.$from.parent.textContent).toBe("Caret here.");
+        });
+    });
+
     it("a diff failure should return false so the caller can fall back to a full rebuild", () => {
         // Arrange — an editor whose action throws stands in for any parse /
         // computeDocDiff / dispatch failure inside applyExternalSync.

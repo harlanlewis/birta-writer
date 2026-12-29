@@ -7,6 +7,7 @@
 ### Fixed
 
 - Saving an `.mdx` file in the moment it is opening no longer risks writing it back empty. The first save could arrive before the editor had finished loading MDX support, and was answered with no text.
+- When something else changes a long document that is open, such as an agent adding to the end of it, the cursor stays where it was. In a document of more than about 500 blocks it could jump to the end, so what you typed next went there.
 
 ---
 
