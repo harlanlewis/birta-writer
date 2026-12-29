@@ -71,6 +71,8 @@ export class DocumentSession {
     private status: SessionStatus = { kind: "ok" };
     /** What the file held when the reader was last told about it. */
     private seen: string | null = null;
+    /** The text the file's own last replaced on the page, and the version the page had it under. */
+    private replaced: { text: string; version: number } | null = null;
     private pageReady = false;
     /** The page let a flush time out and has said nothing since. */
     private pageSilent = false;
@@ -119,6 +121,7 @@ export class DocumentSession {
             case "ready": {
                 this.flushes.resetWebviewBaseline(KEY);
                 this.pageReady = true;
+                this.replaced = null;
                 const { frontmatter, body } = extractFrontmatter(this.text);
                 this.host.post({
                     type: "init", content: body, frontmatter,
@@ -132,7 +135,7 @@ export class DocumentSession {
             }
             case "update":
                 if (!this.flushes.isAdmissibleBase(KEY, message.baseSyncVersion)) {
-                    this.pushDocument();
+                    this.typedOverReplaced(message.baseSyncVersion, ({ frontmatter }) => frontmatter + message.content);
                 } else if (this.flushes.claimSeq(KEY, message.seq)) {
                     this.adopt(this.frontmatter + message.content);
                 }
@@ -143,7 +146,7 @@ export class DocumentSession {
                     this.frontmatter = message.frontmatter;
                     this.adopt(message.frontmatter + body);
                 } else {
-                    this.pushDocument();
+                    this.typedOverReplaced(message.baseSyncVersion, ({ body }) => message.frontmatter + body);
                 }
                 return true;
             case "flushResult":
@@ -264,12 +267,39 @@ export class DocumentSession {
         return answered;
     }
 
+    /**
+     * An edit made just before the page heard that the file had changed. The
+     * file's new text is already on its way there, so nothing is sent again;
+     * but if the edit holds words the replaced text did not, both sides have
+     * changed, and the reader is asked with their own text back on screen.
+     */
+    private typedOverReplaced(version: number, edited: (was: { frontmatter: string; body: string }) => string): void {
+        if (this.replaced?.version !== version) { return; }
+        const was = this.replaced.text;
+        const text = edited(extractFrontmatter(was));
+        // The page may have sent several before it heard, each with all of the last.
+        const more = this.status.kind === "conflict" && this.base === was;
+        if (!more) {
+            if (text === was || text === this.base || this.dirty || this.status.kind !== "ok") { return; }
+            this.seen = this.base;
+            this.base = was;
+        }
+        this.text = text;
+        this.frontmatter = extractFrontmatter(text).frontmatter;
+        this.keepDraft();
+        this.flushes.bumpVersion(KEY);
+        this.pushDocument();
+        this.setStatus({ kind: "conflict" });
+    }
+
     private adopt(text: string, schedule = true): void {
         if (this.readOnly) { return; }
         this.text = text;
         if (this.status.kind !== "ok") {
             // Nothing may be written, so the draft is the only copy.
             if (this.dirty) { this.keepDraft(); }
+            // Taken back: there may be nothing left to settle.
+            else if (schedule) { this.settleSoon(); }
             return;
         }
         if (schedule) { this.saveSoon(); }
@@ -277,6 +307,10 @@ export class DocumentSession {
 
     private saveSoon(): void {
         if (this.status.kind !== "ok" || this.readOnly || !this.dirty) { return; }
+        this.settleSoon();
+    }
+
+    private settleSoon(): void {
         clearTimeout(this.timer);
         this.timer = setTimeout(() => { void this.save(); }, AUTOSAVE_MS);
     }
@@ -293,7 +327,8 @@ export class DocumentSession {
 
     private write(): void {
         clearTimeout(this.timer);
-        if (this.readOnly || !this.dirty) { return; }
+        // With nothing edited there can still be a failure, and its draft, to clear.
+        if (this.readOnly || (!this.dirty && this.status.kind === "ok")) { return; }
         if (!this.reconcile() || !this.dirty) { return; }
         try {
             // Asked every time: the write replaces the file, which a file made
@@ -343,6 +378,7 @@ export class DocumentSession {
 
     private takeDisk(text: string): void {
         clearTimeout(this.timer);
+        this.replaced = { text: this.text, version: this.flushes.currentVersion(KEY) };
         this.base = text;
         this.text = text;
         this.seen = null;

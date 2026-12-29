@@ -44,6 +44,8 @@ export interface PaneOptions {
 interface OpenDocument {
     /** Null until it is this document's turn: a page says it is ready once, and has to be heard. */
     page: RendererPage | null;
+    /** When the reader was told it could not be left with everything saved. */
+    refusedAt?: number;
     file: string;
     root: string;
     session: DocumentSession;
@@ -115,7 +117,8 @@ export class Pane {
 
     /** Another opener asked this pane for something. */
     requested(request: PaneRequest): PaneReply {
-        void this.inTurn(() => this.goTo(request));
+        const asked = Date.now();
+        void this.inTurn(() => this.goTo(request, asked));
         return { terminal: process.env.HC_TERMINAL_ID ?? null };
     }
 
@@ -140,7 +143,7 @@ export class Pane {
         return next;
     }
 
-    private async goTo(request: PaneRequest): Promise<void> {
+    private async goTo(request: PaneRequest, asked: number): Promise<void> {
         try {
             if (this.document && sameFile(this.document.file, request.file)) {
                 const line = requestedLine(request, this.document.session.editorText);
@@ -154,11 +157,11 @@ export class Pane {
             }
             const next = this.load(taken.file, taken.claim, request);
             const left = this.document;
-            const last = await this.leave().catch((err: unknown) => { letGo(next.open); throw err; });
+            const last = await this.leave(asked).catch((err: unknown) => { letGo(next.open); throw err; });
             this.show(next);
             last?.close();
             if (left?.session.dirty) {
-                this.say(`${path.basename(left.file)} has changes that could not be saved. A draft is kept, and opening the file again brings it back.`);
+                this.say(`${path.basename(left.file)} has changes that could not be saved. A draft is kept, and opening the file again${left.session.current.kind === "missing" ? ", if it comes back," : ""} restores it.`);
             }
         } catch (err) {
             this.say(err instanceof CannotOpen ? err.message : `Could not open ${path.basename(request.file)}.`);
@@ -215,7 +218,7 @@ export class Pane {
     }
 
     /** Save and let go of the document. Its page is the caller's to close, once something else is on screen. */
-    private async leave(): Promise<RendererPage | null> {
+    private async leave(asked = 0): Promise<RendererPage | null> {
         const leaving = this.document;
         if (!leaving) { return null; }
         // Said only when it takes long enough to wonder about.
@@ -223,7 +226,12 @@ export class Pane {
         const whole = await leaving.session.close().finally(() => { clearTimeout(waiting); });
         if (!whole) {
             this.options.log(`${leaving.file}: the page did not hand over all its text`);
-            if (!this.closing) { throw new CannotOpen(`${path.basename(leaving.file)} is still being saved. Try again in a moment.`); }
+            // A page that has crashed never will, so asking again, having been
+            // told, is enough to leave it. A click made while waiting is not.
+            if (!this.closing && !(leaving.refusedAt && leaving.refusedAt < asked)) {
+                leaving.refusedAt = Date.now();
+                throw new CannotOpen(`${path.basename(leaving.file)} is not answering, so its latest changes may not be saved. Open the other document again to leave without them.`);
+            }
         }
         if (!this.closing && leaving.session.current.kind !== "ok" && !leaving.session.hasDraft) {
             // This page is the only place those words are.
@@ -321,8 +329,9 @@ export class Pane {
     private async follow(link: string, wiki: boolean): Promise<void> {
         const open = this.document;
         if (!open) { return; }
+        const asked = Date.now();
         const target = await resolveLink(link, wiki, open.file, open.root);
-        if (target.kind === "document") { await this.inTurn(() => this.goTo(target.request)); }
+        if (target.kind === "document") { await this.inTurn(() => this.goTo(target.request, asked)); }
         else if (target.kind === "file") { revealFile(target.file); }
         else { this.say(`Could not find ${link}.`); }
     }

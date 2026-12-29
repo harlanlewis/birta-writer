@@ -107,16 +107,43 @@ describe("DocumentSession", () => {
         expect(t.writes).toEqual([]);
     });
 
-    it("drops an update made against the text an outside change replaced", async () => {
+    it("asks about words typed just before the page heard of an outside change", async () => {
         const t = setup("a\n");
         t.setDisk("agent\n");
         await t.session.diskChanged();
-        t.staleUpdate("a typed\n", 0);
-        // Asked at once: the flush before a save would hide a wrong answer.
-        expect(t.session.editorText).toBe("agent\n");
+        t.staleUpdate("a t\n", 0);
+        t.staleUpdate("a ty\n", 0);
+        expect(t.session.current.kind).toBe("conflict");
+        expect(t.body()).toBe("a ty\n");
+        expect(t.draft()).toBe("a ty\n");
         await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
         expect(t.writes).toEqual([]);
-        expect(t.body()).toBe("agent\n");
+        await t.session.resolve("keep");
+        expect(t.writes).toEqual(["a ty\n"]);
+    });
+
+    it("sends nothing again for a late update that holds no new words", async () => {
+        const t = setup("a\n");
+        t.setDisk("agent\n");
+        await t.session.diskChanged();
+        const sent = t.posted.length;
+        t.staleUpdate("a\n", 0);
+        expect(t.posted).toHaveLength(sent);
+        expect(t.session.editorText).toBe("agent\n");
+        expect(t.session.current.kind).toBe("ok");
+    });
+
+    it("forgets a failed save, and its draft, once the words are taken back", async () => {
+        const t = setup("a\n");
+        t.failWrites(true);
+        t.type("a oops\n");
+        await t.session.save();
+        expect(t.draft()).toBe("a oops\n");
+        t.type("a\n");
+        await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 10);
+        expect(t.session.current.kind).toBe("ok");
+        expect(t.draft()).toBeNull();
+        expect(t.writes).toEqual([]);
     });
 
     it("counts an unposted keystroke as an edit when the file changes", async () => {
