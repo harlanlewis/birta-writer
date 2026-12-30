@@ -14,6 +14,12 @@ Versions are shared. Both files are stamped with the same release version, and a
 
 ---
 
+## [2026.1230.0] - 2026, December 30
+
+_No user-visible changes; internal work only._
+
+---
+
 ## [2026.1228.0] - 2026, December 28
 
 _No user-visible changes; internal work only._
