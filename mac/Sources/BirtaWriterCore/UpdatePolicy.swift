@@ -311,7 +311,7 @@ public enum UpdatePolicy {
         /// Something newer, by tag, and whether its bytes have already arrived.
         case found(latest: String, staged: Bool)
         case upToDate
-        /// The release host could not be reached or did not answer.
+        /// No usable release information, including a failed connection.
         case unreachable
         /// A check is already running.
         case busy
@@ -380,7 +380,7 @@ public enum UpdatePolicy {
         case .unreachable:
             return CheckReport(
                 title: "Could not check for updates.",
-                detail: "\(appName) could not reach its release page. Check your connection and try again.",
+                detail: "\(appName) couldn't get the latest release information from GitHub. Try again later.",
                 buttons: ["OK"])
         case .busy:
             return CheckReport(

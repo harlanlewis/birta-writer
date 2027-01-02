@@ -25,6 +25,17 @@ public enum ReleaseFeed {
     /// release.yml` that produces the name. Nothing but a test relates them.
     public static let assetPrefix = "BirtaWriter-"
 
+    /// The public release page identifies a tag but doesn't list assets
+    /// in its headers. Accept only this project's canonical release URL.
+    public static func release(at page: URL, under releases: URL) -> Release? {
+        let tag = page.lastPathComponent
+        guard page == releases.appending(components: "tag", tag),
+              tag.hasPrefix("v"), releaseDay(of: tag) != nil else { return nil }
+        let archive = releases.appending(components: "download", tag, assetPrefix + tag.dropFirst())
+            .appendingPathExtension("zip")
+        return Release(tag: tag, appURL: archive, checksumURL: archive.appendingPathExtension("sha256"))
+    }
+
     /// Read the newest release out of the API's JSON.
     ///
     /// Parsed with `JSONSerialization` rather than by pattern, which is what

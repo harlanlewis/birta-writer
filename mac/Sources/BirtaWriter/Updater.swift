@@ -174,16 +174,10 @@ final class Updater {
             Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
                 ?? AboutInfo.unstampedVersion
         }
-        /// Answers with the body and the HTTP status, 0 for a transport
-        /// failure. One closure rather than a URLSession subclass: what a test
-        /// needs to vary is the answer, not the machinery that fetched it.
-        var fetch: (URL, @escaping (Data?, Int) -> Void) -> Void = { url, done in
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 15
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                done(data, (response as? HTTPURLResponse)?.statusCode ?? 0)
-            }.resume()
+        /// A HEAD request reads the public page without downloading its body.
+        /// The final URL identifies the release after GitHub redirects /latest.
+        var fetch: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
         }
         /// The archive and the checksum beside it. Separate from `fetch`,
         /// which reports a status code because a check has to tell a 500 from
@@ -234,6 +228,38 @@ final class Updater {
 
     // MARK: checking
 
+    private func latestRelease() async -> ReleaseFeed.Release? {
+        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await environment.fetch(request),
+              let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode == 200 { return ReleaseFeed.parse(data) }
+
+        // A secondary rate limit can return 403 with quota still available.
+        // Ask the public release page instead of guessing from the error text.
+        guard http.statusCode == 403 || http.statusCode == 429,
+              let releases = URL(string: "https://github.com/\(repo)/releases"),
+              let page = await head(releases.appendingPathComponent("latest")),
+              let release = ReleaseFeed.release(at: page, under: releases) else { return nil }
+
+        // The tag goes live before the Mac job attaches its files.
+        if ReleaseFeed.isNewer(release.tag, than: currentVersion) {
+            guard let checksum = release.checksumURL,
+                  await head(release.appURL) != nil, await head(checksum) != nil else { return nil }
+        }
+        return release
+    }
+
+    private func head(_ url: URL) async -> URL? {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "HEAD"
+        request.httpShouldHandleCookies = false
+        guard let (_, response) = try? await environment.fetch(request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return response.url
+    }
+
     /// Ask, and say what came back.
     ///
     /// `force` is the user pressing a button, which happens whatever the
@@ -245,10 +271,6 @@ final class Updater {
             done?(.refused)
             return
         }
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
-            done?(.failed)
-            return
-        }
         checking = true
         // Stamped when the request GOES OUT, not when it comes back, and that
         // is deliberate: a machine that is offline fails every check, and a
@@ -256,40 +278,28 @@ final class Updater {
         // on every timer tick for the whole flight. The question this paces is
         // how often the app reaches for the network, and it reached.
         environment.recordCheck(environment.now())
-        environment.fetch(url) { [weak self] data, code in
-            Task { @MainActor in
-                guard let self else { return }
-                self.checking = false
-                guard code == 200, let data, let release = ReleaseFeed.parse(data) else {
-                    done?(.failed)
-                    return
-                }
-                guard ReleaseFeed.isNewer(release.tag, than: self.currentVersion) else {
-                    done?(.upToDate)
-                    return
-                }
-                self.available = release
-                // Fetched before anybody is asked, which is the whole of what
-                // the automatic setting now buys: by the time the offer is
-                // answered, or the machine goes quiet, there is nothing left
-                // to wait for. Not for a version already declined, which would
-                // be spending somebody's bandwidth on an answer they gave.
-                if self.environment.autoUpdate(),
-                   !self.environment.onMeteredNetwork(),
-                   UpdatePolicy.shouldOffer(tag: release.tag, declined: self.environment.declined()) {
-                    self.stage(release)
-                }
-                // The offer is for a check nobody asked for. A forced check
-                // is a button, and the button's own completion carries the
-                // answer; raising the offer as well would put two sheets
-                // about one release on the same window. And not while a swap
-                // is armed: that swap runs at the next quit whatever is
-                // offered, so a Restart button here would reach `install`,
-                // be refused, and do nothing. The quit installs what was
-                // armed and the launch after it finds this release again.
-                if !force, !self.armed { self.onUpdateAvailable?(release.tag) }
-                done?(.found(release.tag))
+        Task { [weak self] in
+            guard let self else { return }
+            let latest = await latestRelease()
+            checking = false
+            guard let release = latest else {
+                done?(.failed)
+                return
             }
+            guard ReleaseFeed.isNewer(release.tag, than: currentVersion) else {
+                done?(.upToDate)
+                return
+            }
+            available = release
+            if environment.autoUpdate(),
+               !environment.onMeteredNetwork(),
+               UpdatePolicy.shouldOffer(tag: release.tag, declined: environment.declined()) {
+                stage(release)
+            }
+            // A forced check answers its button directly. An armed swap
+            // already owns the next quit and cannot accept another install.
+            if !force, !armed { onUpdateAvailable?(release.tag) }
+            done?(.found(release.tag))
         }
     }
 

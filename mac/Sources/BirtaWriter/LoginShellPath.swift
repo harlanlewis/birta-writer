@@ -38,20 +38,40 @@ final class LoginShellPath {
     /// the person's own, which is the only thing the app ever passes.
     private let shellOverride: String?
 
-    /// Who is waiting on the run in flight, or nil when none is. Several asks
-    /// while one shell runs share its answer instead of starting more shells:
-    /// a window coming forward redraws the row more than once.
-    private var waiting: [(String?) -> Void]?
+    struct Answer {
+        let path: String
+        let configDirectory: String?
+    }
+
+    /// A window coming forward can redraw the row several times. Share
+    /// the shell already running, but never reuse a completed answer.
+    private var waiting: [(Answer?) -> Void]?
 
     init(shell: String? = nil, cap: TimeInterval = LoginShellPath.defaultCap) {
         self.shellOverride = shell
         self.cap = cap
     }
 
-    /// Run the shell, and hand `answer` its `PATH`, or nil when it did not
-    /// say one, which the caller reads as "not known" rather than as "there
-    /// is no PATH".
-    func ask(_ answer: @escaping (String?) -> Void) {
+    /// The probe and the installer must agree on which shell owns the
+    /// startup file. If Finder provides no SHELL, consult the account
+    /// rather than guessing zsh and editing the wrong file.
+    static let executable = ShellPath.shell(fromEnvironment: ProcessInfo.processInfo.environment,
+                                            accountShell: accountShell())
+
+    private static func accountShell() -> String? {
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        let size = sysconf(_SC_GETPW_R_SIZE_MAX)
+        guard size > 0 else { return nil }
+        return withUnsafeTemporaryAllocation(of: CChar.self, capacity: size) { buffer in
+            guard getpwuid_r(getuid(), &entry, buffer.baseAddress!, size, &result) == 0,
+                  result != nil, let shell = entry.pw_shell else { return nil }
+            return String(validatingCString: shell)
+        }
+    }
+
+    /// Return PATH and the shell's config directory, or nil if PATH is unknown.
+    func ask(_ answer: @escaping (Answer?) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         if waiting != nil {
             waiting?.append(answer)
@@ -77,11 +97,11 @@ final class LoginShellPath {
     /// pipe, and a daemon an rc file launches can hold it open for as long as
     /// it lives, which would leave this run, and every ask waiting on it,
     /// waiting with it.
-    private func run() -> String? {
+    private func run() -> Answer? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: shellOverride
-            ?? ShellPath.shell(fromEnvironment: ProcessInfo.processInfo.environment))
-        process.arguments = ShellPath.arguments()
+        guard let executable = shellOverride ?? Self.executable else { return nil }
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ShellPath.arguments(script: CommandPath.Shell(executable: executable)?.probe ?? ShellPath.script)
         let pipe = Pipe()
         process.standardOutput = pipe
         // Discarded rather than interleaved. An interactive shell writes
@@ -157,6 +177,10 @@ final class LoginShellPath {
         }
         lock.lock()
         defer { lock.unlock() }
-        return ShellPath.path(fromOutput: String(decoding: output, as: UTF8.self))
+        // A startup banner need not be UTF-8. Only the directory used for
+        // writing a file needs an exact, lossless decoding.
+        let text = String(decoding: output, as: UTF8.self)
+        guard let path = ShellPath.path(fromOutput: text) else { return nil }
+        return Answer(path: path, configDirectory: ShellPath.configDirectory(fromOutput: output))
     }
 }

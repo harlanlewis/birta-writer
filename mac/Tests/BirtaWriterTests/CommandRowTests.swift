@@ -111,7 +111,7 @@ final class CommandRowTests: XCTestCase {
             Notification(name: NSControl.textDidChangeNotification, object: field))
 
         XCTAssertEqual(row.caption?.stringValue,
-                       SettingsWindowController.commandHelp(name: "notes", link: Prefs.commandLink),
+                       SettingsWindowController.commandHelp(name: "notes", link: controller.commandLink),
                        "the row's sentence did not follow the field")
         // Nothing was written: the name belongs to the edit's end.
         XCTAssertNotEqual(Prefs.commandName, "notes")
@@ -138,37 +138,24 @@ final class CommandRowTests: XCTestCase {
         XCTAssertTrue(help.contains(link.deletingLastPathComponent().lastPathComponent), help)
     }
 
-    /// The switch row says nothing when nothing is wrong, whether or not the
-    /// command is installed. What installing gets you is the name row's
-    /// sentence; this row is for problems, and
-    /// `testARefusalShouldReplaceWhateverElse` below is where that is asked.
-    func testTheSwitchRowShouldSayNothingWhenNothingIsWrong() {
+    func testBeforeInstallingTheRowShouldDiscloseShellSetupUnlessOptedOut() {
         let controller = makeController()
+        controller.commandShell = .zsh
+        controller.leaveShellProfileAlone = { false }
+        let off = controller.commandAvailability(name: "notes", link: link, installed: false, path: nil)
+        XCTAssertTrue(off.note.contains("notes"))
+        XCTAssertTrue(off.note.contains("shell"))
+        controller.leaveShellProfileAlone = { true }
+        XCTAssertEqual(controller.commandAvailability(name: "notes", link: link, installed: false, path: nil).note, "")
+    }
+
+    func testAnExistingInstallMissingFromPathShouldExplainHowToRunTheCommand() {
         let link = self.link
-        let onPath = "/usr/bin:/bin:" + link.deletingLastPathComponent().path
-        for installed in [false, true] {
-            let availability = controller.commandAvailability(name: "bwr", link: link,
-                                                              installed: installed, path: onPath)
-            XCTAssertEqual(availability.note, "", "installed: \(installed)")
-        }
+        let status = makeController().commandAvailability(name: "bwr", link: link, installed: true, path: "/usr/bin")
+        XCTAssertTrue(status.isProblem)
+        XCTAssertTrue(status.note.contains(link.path))
     }
 
-    /// The pairing this row exists for: the link is there and the name still
-    /// does nothing, because the directory it is in is on nobody's `PATH`. A
-    /// row that reported only the link would call this ready.
-    func testALinkInADirectoryOffPathShouldBeReportedAsAProblem() {
-        let controller = makeController()
-        // The PATH is handed in, so the row is asked about a shell whose PATH
-        // provably lacks the link's directory rather than about whatever this
-        // test process happened to inherit, which may be nothing at all.
-        let availability = controller.commandAvailability(name: "bwr", link: link, installed: true,
-                                                          path: "/usr/bin:/bin")
-        XCTAssertTrue(availability.isProblem, availability.note)
-        XCTAssertTrue(availability.note.contains("PATH"), availability.note)
-    }
-
-    /// The other answer of the same rule, so the test above is not satisfied
-    /// by a row that calls every link a problem.
     func testALinkInADirectoryOnPathShouldNotBeReportedAsAProblem() {
         let controller = makeController()
         // Read once: `link` is a fresh directory on every access, so reading
@@ -177,7 +164,8 @@ final class CommandRowTests: XCTestCase {
         let onPath = "/usr/bin:/bin:" + link.deletingLastPathComponent().path
         let availability = controller.commandAvailability(name: "bwr", link: link, installed: true,
                                                           path: onPath)
-        XCTAssertFalse(availability.isProblem, availability.note)
+        XCTAssertFalse(availability.isProblem)
+        XCTAssertEqual(availability.note, "")
     }
 
     /// A refusal replaces the standing, whatever the standing was. Telling
@@ -210,6 +198,197 @@ final class CommandRowTests: XCTestCase {
         XCTAssertEqual(SettingsWindowController.typedName(in: field), "notes")
     }
 
+    func testAShadowedCommandShouldNotOfferToChangePathOrder() {
+        let state = makeController().commandAvailability(name: "ls", link: link,
+                                                          installed: true, path: "/bin:/usr/bin")
+        XCTAssertTrue(state.isProblem)
+        XCTAssertTrue(state.note.contains("/bin/ls"))
+    }
+
+    /// Drive the actual switch with a private home, command and shell replies.
+    private func withInstall(_ run: (SettingsWindowController, Asks, URL, NSTextField,
+                                     (NSControl.StateValue) throws -> Void) throws -> Void) throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = home.appendingPathComponent("Birta Writer.app/Contents/MacOS/bwr")
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: target)
+        let controller = makeController()
+        defer { controller.window?.close() }
+        controller.commandHome = home
+        controller.commandTarget = target
+        controller.commandShell = .zsh
+        controller.leaveShellProfileAlone = { false }
+        let asks = counting(controller)
+        controller.selectTabForTesting("advanced")
+        let row = try XCTUnwrap(controller.rowForTesting(.commandLine))
+        let caption = try XCTUnwrap(row.caption)
+        func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+            if let match = view as? T { return match }
+            for child in view.subviews {
+                if let found = find(type, in: child) { return found }
+            }
+            return nil
+        }
+        let toggle = try XCTUnwrap(find(NSSwitch.self, in: row))
+        func flip(_ state: NSControl.StateValue) throws {
+            toggle.state = state
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(toggle.action), to: toggle.target, from: toggle))
+        }
+        try run(controller, asks, home.appendingPathComponent(".zshrc"), caption, flip)
+    }
+
+    func testOneSwitchShouldSetUpTheShellVerifyAndAllowUndo() throws {
+        try withInstall { controller, asks, file, caption, flip in
+            try flip(.on)
+            XCTAssertTrue(FileManager.default.isExecutableFile(atPath: controller.commandLink.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            try asks.answer("/usr/bin:/bin")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertFalse(caption.stringValue.contains("new Terminal window"))
+            try asks.answer("/usr/bin:/bin:" + controller.commandLink.deletingLastPathComponent().path)
+            XCTAssertTrue(caption.stringValue.contains("new Terminal window"))
+            XCTAssertTrue(caption.stringValue.contains(file.lastPathComponent))
+            let undo = try XCTUnwrap(controller.window?.undoManager)
+            XCTAssertTrue(undo.canUndo)
+            XCTAssertTrue(controller.window!.tryToPerform(Selector(("undo:")), with: nil))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            try asks.answer("/usr/bin:/bin")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            let restored = controller.commandAvailability(name: "bwr", link: controller.commandLink,
+                                                          installed: true, path: "/usr/bin:/bin")
+            XCTAssertFalse(restored.isProblem)
+            XCTAssertTrue(caption.stringValue.contains("undone"))
+            try flip(.off)
+            try flip(.on)
+            try asks.answer("/usr/bin:/bin")
+            try asks.answer(controller.commandLink.deletingLastPathComponent().path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    func testAnExistingPathOrOptOutShouldLeaveTheProfileUntouched() throws {
+        for mode in ["ready", "managed", "unknown", "unanswered", "shadowed"] {
+            try withInstall { controller, asks, file, caption, flip in
+                let original = Data("# managed shell".utf8)
+                try original.write(to: file)
+                var path: String? = "/usr/bin:/bin"
+                switch mode {
+                case "ready": path = controller.commandLink.deletingLastPathComponent().path
+                case "managed": controller.leaveShellProfileAlone = { true }
+                case "unknown": controller.commandShell = nil
+                case "unanswered": path = nil
+                default:
+                    let other = controller.commandHome.appendingPathComponent(Prefs.commandName)
+                    try FileManager.default.copyItem(at: controller.commandTarget, to: other)
+                    path = controller.commandHome.path
+                }
+                try flip(.on)
+                try asks.answer(path)
+                XCTAssertEqual(try Data(contentsOf: file), original, mode)
+                XCTAssertEqual(caption.isHidden, mode == "ready", mode)
+                XCTAssertTrue(asks.pending.isEmpty)
+                try flip(.off)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: controller.commandLink.path))
+            }
+        }
+    }
+
+    func testFailedVerificationOrCancellationShouldRestoreTheProfile() throws {
+        for mode in ["unanswered", "missing", "cancel", "cancelBeforeWrite"] {
+            try withInstall { controller, asks, file, caption, flip in
+                let original = Data("# existing".utf8)
+                try original.write(to: file)
+                try flip(.on)
+                if mode == "cancelBeforeWrite" { try flip(.off) }
+                try asks.answer("/usr/bin:/bin")
+                if mode != "cancelBeforeWrite" {
+                    XCTAssertNotEqual(try Data(contentsOf: file), original)
+                    if mode == "cancel" { try flip(.off) }
+                    try asks.answer(mode == "unanswered" ? nil : "/usr/bin:/bin")
+                }
+                XCTAssertEqual(try Data(contentsOf: file), original, mode)
+                if mode == "missing" || mode == "unanswered" {
+                    XCTAssertTrue(caption.stringValue.contains(controller.commandLink.lastPathComponent))
+                }
+            }
+        }
+    }
+
+    func testLeavingAdvancedShouldRetireUndoEvenDuringVerification() throws {
+        for timing in ["pending", "verified", "close"] {
+            try withInstall { controller, asks, file, _, flip in
+                try flip(.on)
+                try asks.answer("/usr/bin:/bin")
+                let path = controller.commandLink.deletingLastPathComponent().path
+                let manager = try XCTUnwrap(controller.window?.undoManager)
+                // The next click is a separate event. An open group can
+                // report canUndo even after its last action is removed.
+                manager.groupsByEvent = false
+                if timing != "pending" {
+                    manager.beginUndoGrouping()
+                    try asks.answer(path)
+                    manager.endUndoGrouping()
+                    XCTAssertTrue(manager.canUndo)
+                }
+                if timing == "close" {
+                    controller.window?.close()
+                } else {
+                    controller.selectTabForTesting("general")
+                }
+                if timing == "pending" {
+                    manager.beginUndoGrouping()
+                    try asks.answer(path)
+                    manager.endUndoGrouping()
+                }
+                manager.undo()
+                XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+                try flip(.off)
+            }
+        }
+    }
+
+    func testManagedProfileShouldKeepManualInstructionsOnRevisit() throws {
+        try withInstall { controller, asks, file, caption, flip in
+            let target = file.deletingLastPathComponent().appendingPathComponent("managed")
+            let original = Data("# managed".utf8)
+            try original.write(to: target)
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+            try flip(.on)
+            try asks.answer("/usr/bin:/bin")
+            controller.selectTabForTesting("general")
+            controller.selectTabForTesting("advanced")
+            try asks.answer("/usr/bin:/bin")
+            XCTAssertEqual(try Data(contentsOf: target), original)
+            XCTAssertTrue(caption.stringValue.contains("Add "))
+            XCTAssertTrue(caption.stringValue.contains("PATH"))
+            controller.refreshTerminalPath(installed: true)
+            try asks.answer(controller.commandLink.deletingLastPathComponent().path)
+            XCTAssertTrue(caption.isHidden)
+            try flip(.off)
+        }
+    }
+
+    func testRemovingACommandShouldNotTakeOtherToolsOffPath() throws {
+        try withInstall { controller, asks, file, _, flip in
+            try flip(.on)
+            try asks.answer("/usr/bin:/bin")
+            let path = controller.commandLink.deletingLastPathComponent().path
+            try asks.answer(path)
+            let configured = try Data(contentsOf: file)
+            let manager = try XCTUnwrap(controller.window?.undoManager)
+            XCTAssertTrue(manager.canUndo)
+            try flip(.off)
+            // Even a removal in the same event must revoke the file edit.
+            manager.undo()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: controller.commandLink.path))
+            XCTAssertEqual(try Data(contentsOf: file), configured)
+            try flip(.on)
+            try asks.answer(path)
+            XCTAssertEqual(try Data(contentsOf: file), configured)
+        }
+    }
+
     // MARK: when the row asks the login shell
 
     /// Before the shell has answered, the row says nothing about `PATH`
@@ -222,11 +401,20 @@ final class CommandRowTests: XCTestCase {
 
     /// The asks the row makes, held for the test to answer.
     private final class Asks {
-        var pending: [(String?) -> Void] = []
+        var pending: [(LoginShellPath.Answer?) -> Void] = []
+        let configDirectory: String
+
+        init(home: URL) { configDirectory = home.path }
+
+        func answer(_ path: String?) throws {
+            let next = try XCTUnwrap(pending.first)
+            pending.removeFirst()
+            next(path.map { LoginShellPath.Answer(path: $0, configDirectory: configDirectory) })
+        }
     }
 
     private func counting(_ controller: SettingsWindowController) -> Asks {
-        let asks = Asks()
+        let asks = Asks(home: controller.commandHome)
         controller.askTerminalPath = { asks.pending.append($0) }
         return asks
     }
@@ -262,11 +450,11 @@ final class CommandRowTests: XCTestCase {
         let asks = counting(controller)
         controller.selectTabForTesting("advanced")
         controller.refreshTerminalPath(installed: true)
-        try XCTUnwrap(asks.pending.last)("/usr/bin:/bin")
+        try asks.answer("/usr/bin:/bin")
         XCTAssertEqual(controller.terminalPath, "/usr/bin:/bin")
 
         controller.refreshTerminalPath(installed: true)
-        try XCTUnwrap(asks.pending.last)(nil)
+        try asks.answer(nil)
         XCTAssertEqual(controller.terminalPath, "/usr/bin:/bin")
     }
 
@@ -282,7 +470,7 @@ final class CommandRowTests: XCTestCase {
         controller.refreshTerminalPath(installed: true)
 
         field.stringValue = "half-typed"
-        try XCTUnwrap(asks.pending.last)("/usr/bin:/bin")
+        try asks.answer("/usr/bin:/bin")
 
         XCTAssertEqual(field.stringValue, "half-typed")
     }

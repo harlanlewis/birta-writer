@@ -68,7 +68,11 @@ final class UpdaterTests: XCTestCase {
         made.environment.currentVersion = { current }
         made.environment.recordCheck = { _ in }
         made.environment.lastCheck = { nil }
-        made.environment.fetch = { _, done in done(body, code) }
+        made.environment.fetch = { request in
+            guard code != 0 else { throw URLError(.notConnectedToInternet) }
+            return (body ?? Data(), HTTPURLResponse(url: request.url!, statusCode: code,
+                                                   httpVersion: nil, headerFields: nil)!)
+        }
         made.environment.download = { _, done in done(nil) }
         made.environment.onMeteredNetwork = { false }
         made.environment.armSwap = { _, _ in
@@ -110,6 +114,54 @@ final class UpdaterTests: XCTestCase {
         }
     }
 
+    private func rateLimited(_ made: Updater, code: Int, page: String, remaining: String? = nil, missing: String? = nil) {
+        made.environment.fetch = { request in
+            let url = request.url!
+            if url.host == "api.github.com" {
+                return (Data(), HTTPURLResponse(url: url, statusCode: code, httpVersion: nil,
+                                                headerFields: remaining.map { ["X-RateLimit-Remaining": $0] })!)
+            }
+            XCTAssertEqual(request.httpMethod, "HEAD")
+            let target = url.lastPathComponent == "latest" ? URL(string: page)! : url
+            let status = missing.map { url.path.hasSuffix($0) } == true ? 404 : 200
+            return (Data(), HTTPURLResponse(url: target, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+
+    func testRateLimitedChecksShouldFindThePublishedMacReleaseWithoutDownloadingIt() {
+        let root = "https://github.com/\(AboutInfo.repository)/releases"
+        let tag = "v2026.821.0"
+        let archive = "\(root)/download/\(tag)/\(ReleaseFeed.assetPrefix)2026.821.0.zip"
+        let cases: [(Int, String?, String, Updater.CheckResult)] = [
+            (403, "0", "2026.821.0", .upToDate),
+            (403, "32", "2026.820.0", .found(tag)),
+            (429, nil, "2026.820.0", .found(tag)),
+        ]
+        for (code, remaining, current, expected) in cases {
+            let made = updater(current: current, autoUpdate: false)
+            made.environment.download = { _, _ in XCTFail("Check Now downloaded an update") }
+            rateLimited(made, code: code, page: "\(root)/tag/\(tag)", remaining: remaining)
+            XCTAssertEqual(result(of: made), expected)
+            if expected == .found(tag) {
+                XCTAssertEqual(made.available?.appURL.absoluteString, archive)
+                XCTAssertEqual(made.available?.checksumURL?.absoluteString, archive + ".sha256")
+            }
+        }
+    }
+
+    func testRateLimitedChecksShouldNotOfferAnUnpublishedOrUnrelatedRelease() {
+        let root = "https://github.com/\(AboutInfo.repository)/releases"
+        let cases: [(String, String?)] = [("https://example.org/releases/tag/v2026.821.0", nil),
+                                         ("\(root)/tag/latest", nil), ("\(root)/tag/v2026.821.0", ".zip"),
+                                         ("\(root)/tag/v2026.821.0", ".sha256")]
+        for (page, missing) in cases {
+            let made = updater(current: "2026.820.0")
+            rateLimited(made, code: 429, page: page, missing: missing)
+            XCTAssertEqual(result(of: made, force: false), .failed, "\(page) \(missing ?? "")")
+            XCTAssertNil(made.available)
+        }
+    }
+
     func testABuildThatCannotUpdateItselfShouldRefuseRatherThanFail() {
         // Refused and failed are different words for the user, and this is the
         // one where no check ever happened.
@@ -137,15 +189,18 @@ final class UpdaterTests: XCTestCase {
 
     func testADueCheckShouldRunAndAnUndueOneShouldNot() {
         let due = updater(body: feed(tag: "v2026.821.0"))
-        var reached = 0
-        due.environment.fetch = { _, done in reached += 1; done(self.feed(tag: "v2026.821.0"), 200) }
+        let offered = expectation(description: "due check offered the newer release")
+        due.onUpdateAvailable = { tag in
+            XCTAssertEqual(tag, "v2026.821.0")
+            offered.fulfill()
+        }
         due.environment.lastCheck = { nil }
         due.checkIfDue()
-        XCTAssertEqual(reached, 1)
+        wait(for: [offered], timeout: 2)
 
         let fresh = updater(body: feed(tag: "v2026.821.0"))
         var touched = 0
-        fresh.environment.fetch = { _, done in touched += 1; done(self.feed(tag: "v2026.821.0"), 200) }
+        fresh.environment.recordCheck = { _ in touched += 1 }
         let now = Date()
         fresh.environment.now = { now }
         fresh.environment.lastCheck = { now.addingTimeInterval(-60) }
@@ -620,7 +675,7 @@ final class UpdaterTests: XCTestCase {
         var offered: [String] = []
         made.onUpdateAvailable = { offered.append($0) }
         // A newer release than the one armed, found by the recheck timer.
-        made.environment.fetch = { _, done in done(self.feed(tag: "v2026.822.0"), 200) }
+        made.environment.fetch = updater(body: feed(tag: "v2026.822.0")).environment.fetch
         XCTAssertEqual(result(of: made, force: false), .found("v2026.822.0"))
         XCTAssertEqual(offered, [], "an offer whose Restart cannot arm anything")
     }

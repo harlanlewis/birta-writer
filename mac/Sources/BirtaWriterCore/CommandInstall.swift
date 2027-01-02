@@ -35,10 +35,11 @@ public enum CommandInstall {
     /// `Contents/Resources` is the placement notarization accepts (MAR-378).
     public static let executableName = "bwr"
 
-    /// Where the link goes: a directory a user owns, on `PATH` by convention
-    /// on a modern Mac and needing no password either way.
+    /// Shared with the shell startup line. A stock Mac does not put it on PATH.
+    static let relativeDirectory = ".local/bin"
+
     public static func defaultDirectory(home: URL) -> URL {
-        home.appendingPathComponent(".local/bin", isDirectory: true)
+        home.appendingPathComponent(relativeDirectory, isDirectory: true)
     }
 
     /// What is at the install path already.
@@ -138,7 +139,7 @@ public enum CommandInstall {
             switch self {
             case .reachable: return ""
             case .notOnPath:
-                return "\(directory) is not on your PATH, so \(name) will not be found yet."
+                return "Installed at \(directory)/\(name). Add \(directory) to your PATH to run \(name) by name."
             case let .shadowed(other):
                 return "\(other) already answers to \(name), and it comes first on your PATH."
             }

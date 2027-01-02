@@ -130,14 +130,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// deleted, has to move this switch.
     private let commandSwitch = NSSwitch()
     private let commandField = NSTextField(string: Prefs.commandName)
-    /// The sentence under the SWITCH, which carries a problem and nothing
-    /// else.
-    ///
-    /// The switch is the INSTALL, so what can go wrong with installing
-    /// belongs to it: a refusal, and a link that nothing on `PATH` can
-    /// reach. What the command is for is said under the field below, where
-    /// the name it names is.
     private let commandCaption = Caption("")
+    var commandHome = FileManager.default.homeDirectoryForCurrentUser
+    var commandTarget = Prefs.commandTarget
+    var commandShell = LoginShellPath.executable.flatMap(CommandPath.Shell.init(executable:))
+    var leaveShellProfileAlone = { Prefs.leaveShellProfileAlone }
+    var commandLink: URL {
+        CommandInstall.defaultDirectory(home: commandHome).appendingPathComponent(Prefs.commandName)
+    }
+    /// The window owns the pending edit until a second shell confirms it.
+    /// Only then does the window's undo manager take over.
+    private var pendingPathChange: CommandPath.Change?
+    private weak var terminalUndo: UndoManager?
+    private enum PathResult: Equatable {
+        case updated(URL), undone, manual, failed(String)
+    }
+    private var pathResult: PathResult?
+    private var checkingPath = false
+    private var pathRevision = 0
     /// The sentence under the FIELD: what installing does and where, with the
     /// name being typed in it. Drawn with its row, which comes and goes
     /// (`showsCommandName`).
@@ -158,7 +168,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     var terminalPath: String?
     /// How the row asks for that `PATH`: the person's own login shell. A seam
     /// so a check can count the asks and answer them itself.
-    var askTerminalPath: (@escaping (String?) -> Void) -> Void = { LoginShellPath.shared.ask($0) }
+    var askTerminalPath: (@escaping (LoginShellPath.Answer?) -> Void) -> Void = { LoginShellPath.shared.ask($0) }
     private let newNoteField = NSTextField(string: Prefs.newNoteNameTemplate)
     private let dockSwitch = NSSwitch()
     private let menuBarSwitch = NSSwitch()
@@ -474,6 +484,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             pane.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             pane.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
         ])
+        if tab != .advanced { endTerminalUndo() }
         shown = tab
         fitWindowToPane()
         // The terminal command's row is on this pane, so arriving at it is
@@ -934,9 +945,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         // worth reading off the disk or the login shell for a row nobody sees.
         guard distribution.offersTerminalCommand else { return }
         let name = Prefs.commandName
-        let link = Prefs.commandLink
+        let link = commandLink
         let installed = CommandInstall.plan(existing: CommandInstall.inspect(link: link),
-                                            target: Prefs.commandTarget) == .alreadyInstalled
+                                            target: commandTarget) == .alreadyInstalled
+        if !installed {
+            endTerminalUndo()
+            pathRevision += 1
+            checkingPath = false
+            terminalPath = nil
+            pathResult = nil
+            if let change = pendingPathChange {
+                pendingPathChange = nil
+                restoreProfile(change)
+            }
+        }
         commandSwitch.state = installed ? .on : .off
         commandField.stringValue = name
         // What a rename has to take with it, remembered here because this is
@@ -978,20 +1000,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         fitWindowToPane()
     }
 
-    /// The sentence under the field.
-    ///
-    /// One sentence whatever the command's standing is. What the row says is
-    /// what installing the name in the field gets you, which is the same
-    /// sentence before and after the link exists; what is WRONG, when
-    /// something is, is the switch row's to say.
-    ///
-    /// Read off the FIELD rather than out of `Prefs`, because the name is
-    /// committed when the edit finishes: a sentence reading the preference
-    /// would name the old command for the whole of an edit, which is exactly
-    /// when somebody is looking at it to see what they are about to get.
+    /// The path follows the field because the name is committed only when
+    /// editing finishes.
     private func showCommandHelp() {
         commandNameCaption.say(
-            Self.commandHelp(name: Self.typedName(in: commandField), link: Prefs.commandLink),
+            Self.commandHelp(name: Self.typedName(in: commandField), link: commandLink),
             bad: false)
     }
 
@@ -1002,42 +1015,41 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         return typed.isEmpty ? Prefs.defaultCommandName : typed
     }
 
-    /// The sentence itself, given a name and where the link goes. Static and
-    /// not private so a check can ask about a directory of its own rather than
-    /// about the command directory belonging to whoever is running it.
+    /// The path the person can type, including the name still being edited.
     static func commandHelp(name: String, link: URL) -> String {
-        "Add \(name) to \(abbreviated(link.deletingLastPathComponent())) so you can open "
-            + "files from Terminal."
+        "\(abbreviated(link.deletingLastPathComponent()))/\(name)"
     }
 
-    /// What the SWITCH row says, given what is on disk: a problem, or nothing.
-    ///
-    /// Nothing is the ordinary answer, and that is the split this row keeps.
-    /// What the switch is FOR is said under the field below it
-    /// (`commandHelp`), beside the name it is about; what can go wrong with
-    /// installing belongs to the switch, which is the control that installs.
-    ///
-    /// A refusal wins over everything else: the one thing this row must not do
-    /// is say the command is ready when the click meant to install it was
-    /// turned away.
-    ///
-    /// Takes the link rather than reading `Prefs`, so a check can ask what the
-    /// row would say about a directory of its own instead of about the command
-    /// directory belonging to whoever is running it.
-    /// `path` is the login shell's `PATH`, or nil while it has not answered,
-    /// which reports no `PATH` problem.
-    func commandAvailability(name: String, link: URL, installed: Bool,
-                             path: String?) -> RowAvailability {
+    private func standing(name: String, link: URL, path: String) -> CommandInstall.Standing {
+        CommandInstall.standing(name: name, directory: link.deletingLastPathComponent().path, path: path,
+                                isExecutable: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    /// A refused action takes precedence over the last shell answer. A
+    /// profile we couldn't edit needs manual setup, not another install.
+    func commandAvailability(name: String, link: URL, installed: Bool, path: String?) -> RowAvailability {
         if let commandRefusal { return .warning(commandRefusal) }
-        let directory = link.deletingLastPathComponent()
-        guard installed, let path else { return .available() }
-        let standing = CommandInstall.standing(
-            name: name,
-            directory: directory.path,
-            path: path,
-            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) })
-        let note = standing.note(name: name, directory: Self.abbreviated(directory))
-        return standing.isProblem ? .warning(note) : .available()
+        if case .failed(let message) = pathResult { return .warning(message) }
+        let canConfigure = commandShell != nil && !leaveShellProfileAlone()
+        let directory = Self.abbreviated(link.deletingLastPathComponent())
+        guard installed else {
+            return canConfigure ? .available("Installs \(name) and adds \(directory) to your shell's PATH if needed.") : .available()
+        }
+        guard let path else { return .available() }
+        let status = standing(name: name, link: link, path: path)
+        if status == .notOnPath, case .undone = pathResult {
+            return .available("PATH change undone. Use \(Self.abbreviated(link)) to open files.")
+        }
+        if status == .notOnPath, canConfigure, pathResult != .manual {
+            return .warning("Use \(Self.abbreviated(link)) or switch off and on again to set up PATH.")
+        }
+        if status.isProblem {
+            return .warning(status.note(name: name, directory: directory))
+        }
+        if case .updated(let file) = pathResult {
+            return .available("Updated \(Self.abbreviated(file)) (Undo: ⌘Z). Open a new Terminal window to use \(name).")
+        }
+        return .available()
     }
 
     /// A path with the home directory written the way a shell writes it. What
@@ -1054,10 +1066,85 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// switch reading on over a command that was never installed.
     @objc private func toggleCommandInstalled() {
         commandRefusal = commandSwitch.state == .on
-            ? CommandInstall.install(link: Prefs.commandLink, target: Prefs.commandTarget)
-            : CommandInstall.uninstall(link: Prefs.commandLink)
+            ? CommandInstall.install(link: commandLink, target: commandTarget)
+            : CommandInstall.uninstall(link: commandLink)
         showCommand()
-        refreshTerminalPath(installed: commandLinkedName != nil)
+        if commandRefusal == nil, commandLinkedName != nil {
+            terminalUndo = window?.undoManager
+            refreshTerminalPath(installed: true, configuring: true)
+        }
+    }
+
+    /// Settings reuses one window across panes and visits. End this edit's
+    /// undo there, even if its verification shell is still running.
+    private func endTerminalUndo() {
+        terminalUndo?.removeAllActions(withTarget: self)
+        terminalUndo = nil
+        if case .updated = pathResult {
+            pathResult = nil
+            showCommandAvailability()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        endTerminalUndo()
+    }
+
+    private func restoreProfile(_ change: CommandPath.Change) {
+        do {
+            try change.undo()
+        } catch {
+            pathResult = .failed("Couldn't undo the change to \(Self.abbreviated(change.profile.file)). Check the file for the Birta Writer entry.")
+        }
+    }
+
+    /// Only the install gesture may edit a profile. A later visit to Settings
+    /// is a read, even when the person has taken the directory off PATH.
+    private func configureTerminalPath(_ shell: LoginShellPath.Answer, revision: Int) {
+        let link = commandLink
+        guard let name = commandLinkedName, let commandShell, !leaveShellProfileAlone(),
+              standing(name: name, link: link, path: shell.path) == .notOnPath,
+              CommandInstall.plan(existing: CommandInstall.inspect(link: link), target: commandTarget) == .alreadyInstalled
+        else { return }
+        guard let profile = CommandPath(home: commandHome, shell: commandShell, configDirectory: shell.configDirectory) else {
+            pathResult = .manual
+            return
+        }
+        do {
+            pendingPathChange = try profile.add()
+        } catch CommandPath.Failure.alreadyAdded {
+            pathResult = .failed("\(Self.abbreviated(profile.file)) already includes \(Self.abbreviated(link.deletingLastPathComponent())), but Terminal can't find \(name). Use \(Self.abbreviated(link)) instead.")
+            return
+        } catch {
+            pathResult = .manual
+            return
+        }
+        // The first shell has finished. A second one must read the new file,
+        // even if the person has switched panes in the meantime.
+        checkingPath = true
+        askTerminalPath { [weak self] answer in
+            guard let self, revision == pathRevision, let change = pendingPathChange else { return }
+            pendingPathChange = nil
+            checkingPath = false
+            if let answer, let name = commandLinkedName,
+               standing(name: name, link: commandLink, path: answer.path) == .reachable {
+                terminalPath = answer.path
+                if terminalUndo != nil { pathResult = .updated(change.profile.file) }
+                terminalUndo?.registerUndo(withTarget: self) { controller in
+                    controller.pathResult = .undone
+                    controller.restoreProfile(change)
+                    controller.terminalPath = nil
+                    controller.showCommandAvailability()
+                    guard case .undone = controller.pathResult else { return }
+                    controller.refreshTerminalPath(installed: controller.commandLinkedName != nil)
+                }
+                terminalUndo?.setActionName("Terminal PATH Change")
+            } else {
+                pathResult = .failed("Couldn't verify Terminal setup. Use \(Self.abbreviated(commandLink)) instead.")
+                restoreProfile(change)
+            }
+            showCommandAvailability()
+        }
     }
 
     /// Ask the login shell for its `PATH` again, and redraw the row from the
@@ -1075,13 +1162,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// window coming forward on another pane has nobody looking at the row,
     /// and arriving at Advanced asks then (`show`).
     ///
-    /// A shell that said nothing keeps the last answer rather than clearing
-    /// it, so one failed run does not take a real warning away.
-    func refreshTerminalPath(installed: Bool) {
-        guard distribution.offersTerminalCommand, installed, shown == .advanced else { return }
-        askTerminalPath { [weak self] path in
-            guard let self, let path else { return }
-            terminalPath = path
+    /// A failed read keeps the last answer. Only an install can follow
+    /// this read with a write or warn that verification was unavailable.
+    func refreshTerminalPath(installed: Bool, configuring: Bool = false) {
+        guard distribution.offersTerminalCommand, installed, shown == .advanced, !checkingPath else { return }
+        pathRevision += 1
+        let revision = pathRevision
+        checkingPath = true
+        if configuring {
+            rowViews[.commandLine]?.apply(.available("Checking Terminal settings..."))
+            fitWindowToPane()
+        }
+        askTerminalPath { [weak self] answer in
+            guard let self, revision == pathRevision else { return }
+            checkingPath = false
+            if let answer {
+                terminalPath = answer.path
+                if configuring { pathResult = nil }
+                if case .failed = pathResult { pathResult = nil }
+                if configuring {
+                    configureTerminalPath(answer, revision: revision)
+                    if checkingPath { return }
+                }
+            } else if configuring, terminalPath == nil {
+                pathResult = .failed("Couldn't check Terminal's PATH. You can use \(Self.abbreviated(commandLink)) directly.")
+            }
             showCommandAvailability()
         }
     }
@@ -1093,9 +1198,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// while somebody may be typing a new name: redrawing the whole row would
     /// put the stored name back over what they typed.
     private func showCommandAvailability() {
-        rowViews[.commandLine]?.apply(commandAvailability(
-            name: commandLinkedName ?? Prefs.commandName, link: Prefs.commandLink,
-            installed: commandLinkedName != nil, path: terminalPath))
+        let status = commandAvailability(name: commandLinkedName ?? Prefs.commandName,
+                                         link: commandLink, installed: commandLinkedName != nil, path: terminalPath)
+        rowViews[.commandLine]?.apply(status)
         fitWindowToPane()
     }
 
@@ -1247,8 +1352,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
                                        to: NoteNameTemplate.referenceURL)],
                     nil)
         case .commandLine:
-            // No field here: it is the row below, which exists only while the
-            // switch is on. The sentence is the problem one (`commandCaption`).
             return (commandSwitch, [], commandCaption)
         case .commandName:
             // The field at the trailing edge, the way the note-name template's
@@ -1872,11 +1975,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             // The command moves WITH its name. Leaving the old link where it
             // is would make a rename install a second command rather than
             // rename the one that is already there.
-            let old = CommandInstall.defaultDirectory(
-                home: FileManager.default.homeDirectoryForCurrentUser)
-                .appendingPathComponent(previous)
+            let old = CommandInstall.defaultDirectory(home: commandHome).appendingPathComponent(previous)
             commandRefusal = CommandInstall.uninstall(link: old)
-                ?? CommandInstall.install(link: Prefs.commandLink, target: Prefs.commandTarget)
+                ?? CommandInstall.install(link: commandLink, target: commandTarget)
         }
         showCommand()
     }
