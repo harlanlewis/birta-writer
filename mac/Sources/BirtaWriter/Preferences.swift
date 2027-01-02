@@ -54,6 +54,7 @@ enum Prefs {
         case hasSeenWelcome
         case autoUpdate
         case commandName
+        case leaveShellProfileAlone
         case newNoteNameTemplate
         case lastUpdateCheck
         case updateDeclinedTag
@@ -121,8 +122,12 @@ enum Prefs {
     /// sandbox was handed. A reset keeps the windows on screen and records
     /// them again, and keeps `lastNotesDirectory`; without their grants the
     /// next launch could read none of those paths.
+    ///
+    /// `leaveShellProfileAlone`: an external policy. Resetting the app
+    /// must not grant it permission to edit another program's settings.
     private static let survivesReset: Set<Key> = [
         .hasSeenWelcome, .lastNotesDirectory, .lastScratchpadFile, .seededDefaultThemes, .accessGrants,
+        .leaveShellProfileAlone,
     ]
 
     /// Keys no setting reads any more, removed at every launch and by a
@@ -812,6 +817,9 @@ enum Prefs {
         return URL(fileURLWithPath: path)
     }
 
+    /// A defaults opt-out also reaches launches from Finder and the Dock.
+    static var leaveShellProfileAlone: Bool { d.bool(forKey: Key.leaveShellProfileAlone.rawValue) }
+
     /// What the shell command Settings installs is CALLED.
     ///
     /// A setting rather than a constant because the name is the one thing
@@ -837,13 +845,7 @@ enum Prefs {
         CommandInstall.defaultName(isDevelopmentBuild: AppFlavor.current == .dev)
     }
 
-    /// Where the link goes.
-    static var commandLink: URL {
-        CommandInstall.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
-            .appendingPathComponent(commandName)
-    }
-
-    /// What it points at, read off the RUNNING bundle rather than written
+    /// What the command points at, read off the RUNNING bundle rather than written
     /// down: an app moved or replaced carries its command with it, and a link
     /// into a copy that is no longer there is one an install repairs.
     static var commandTarget: URL {
@@ -923,26 +925,16 @@ enum Prefs {
         set { d.set(newValue, forKey: Key.showInMenuBar.rawValue) }
     }
 
-    /// Whether this install has never stored a setting.
-    ///
-    /// The absence of every key, which is what a first launch looks like and
-    /// nothing else does.
-    ///
-    /// EVERY key, `hasSeenWelcome` included. Its setter stores `false` rather
-    /// than removing it, so the key is present either way, and `reset`
-    /// deliberately leaves it set: excluding it here would make the state
-    /// after a reset indistinguishable from a first launch, and Show Welcome
-    /// would then write the onboarding answers over a reset that was done to
-    /// get out of them.
-    ///
-    /// EXCEPT `accessGrants`, which is not something a person set but a record
-    /// the store build takes the moment a file is handed over, and a launch
-    /// that came from Open With hands one over before this is read. Counted,
-    /// it would make that first launch an existing install.
+    /// A stored setting, even `hasSeenWelcome = false`, identifies a returning
+    /// user. Two keys can arrive before launch: a sandbox grant from Open
+    /// With and the shell policy set through defaults. Neither is evidence
+    /// that the user has run the app.
     static var isFirstLaunch: Bool { isFirstLaunch(in: d) }
 
     static func isFirstLaunch(in store: UserDefaults) -> Bool {
-        Key.allCases.allSatisfy { $0 == .accessGrants || store.object(forKey: $0.rawValue) == nil }
+        Key.allCases.allSatisfy {
+            $0 == .accessGrants || $0 == .leaveShellProfileAlone || store.object(forKey: $0.rawValue) == nil
+        }
     }
 
     /// The store channel's bookmarks, in the form `AccessGrantList` stores.
@@ -1062,6 +1054,7 @@ enum Prefs {
         // settings that differ from their defaults, and installation is a fact
         // about the filesystem rather than a setting.
         report("command name", commandName != defaultCommandName)
+        report("shell profile changes", leaveShellProfileAlone, "off")
         report("note home", noteHome != .iCloud, noteHome.rawValue)
         report("open to a blank note", openToBlankNote, "on")
         report("open files in", openFilesIn != .default, openFilesIn.rawValue)

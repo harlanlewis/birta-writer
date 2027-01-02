@@ -12,6 +12,14 @@ Versions are shared. Both files are stamped with the same release version, and a
 
 ## [Unreleased]
 
+### Changed
+
+- Turning on Open from Terminal now adds `~/.local/bin` to your `PATH` if needed in zsh, bash, sh or fish. Settings shows which file changed and offers Undo until you leave the pane. Open a new Terminal window to use `bwr`. To manage your own `PATH`, set the `leaveShellProfileAlone` preference as described in the [Mac guide](README.md).
+
+### Fixed
+
+- Check for Updates and automatic checks now use GitHub's public release page when your network runs out of GitHub API requests. A failed check no longer tells you to fix your connection.
+
 ---
 
 ## [2026.1230.0] - 2026, December 30

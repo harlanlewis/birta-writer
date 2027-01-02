@@ -38,11 +38,26 @@ final class LoginShellPathTests: XCTestCase {
         return String(data: found, encoding: .utf8) ?? ""
     }
 
+    func testANonUTF8GreetingShouldNotHideTheShellAnswer() throws {
+        let script = try shell("""
+            printf 'caf\\351\\n\\000/Users/name/config\\000'
+            printf '\(ShellPath.openMarker)/usr/bin:/bin\(ShellPath.closeMarker)'
+            """)
+        let resolver = LoginShellPath(shell: script.path, cap: Self.patientCap)
+        let answered = expectation(description: "answered")
+        resolver.ask {
+            XCTAssertEqual($0?.path, "/usr/bin:/bin")
+            XCTAssertEqual($0?.configDirectory, "/Users/name/config")
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: Self.patientCap + 10)
+    }
+
     func testTheLoginShellShouldAnswerWithItsOwnPath() throws {
         let resolver = LoginShellPath(cap: Self.patientCap)
         let answered = expectation(description: "answered")
         var answer: String?
-        resolver.ask { answer = $0; answered.fulfill() }
+        resolver.ask { answer = $0?.path; answered.fulfill() }
         wait(for: [answered], timeout: Self.patientCap + 10)
 
         let path = try XCTUnwrap(answer, "the login shell reported no PATH at all")
@@ -78,7 +93,7 @@ final class LoginShellPathTests: XCTestCase {
         answered.expectedFulfillmentCount = callers
         var answers: [String?] = []
         for _ in 0..<callers {
-            resolver.ask { answers.append($0); answered.fulfill() }
+            resolver.ask { answers.append($0?.path); answered.fulfill() }
         }
         wait(for: [answered], timeout: Self.patientCap + 10)
 
@@ -102,7 +117,7 @@ final class LoginShellPathTests: XCTestCase {
         var answers: [String?] = []
         for _ in 0..<2 {
             let answered = expectation(description: "answered")
-            resolver.ask { answers.append($0); answered.fulfill() }
+            resolver.ask { answers.append($0?.path); answered.fulfill() }
             wait(for: [answered], timeout: Self.patientCap + 10)
         }
         XCTAssertEqual(answers, ["1", "2"])
@@ -125,7 +140,7 @@ final class LoginShellPathTests: XCTestCase {
         let resolver = LoginShellPath(shell: script.path, cap: 0.3)
         let answered = expectation(description: "answered")
         var answer: String? = "unanswered"
-        resolver.ask { answer = $0; answered.fulfill() }
+        resolver.ask { answer = $0?.path; answered.fulfill() }
         wait(for: [answered], timeout: 10)
         XCTAssertNil(answer, "a shell that said nothing produced a PATH")
 
@@ -154,7 +169,7 @@ final class LoginShellPathTests: XCTestCase {
         for round in 0..<2 {
             let answered = expectation(description: "round \(round) answered")
             var answer: String? = "unanswered"
-            resolver.ask { answer = $0; answered.fulfill() }
+            resolver.ask { answer = $0?.path; answered.fulfill() }
             wait(for: [answered], timeout: 10)
             XCTAssertNil(answer, "round \(round)")
         }

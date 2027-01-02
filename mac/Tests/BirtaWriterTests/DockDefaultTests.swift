@@ -23,6 +23,15 @@ final class DockDefaultTests: XCTestCase {
 
     private var stored: Any? { store.object(forKey: Prefs.Key.showInDock.rawValue) }
 
+    func testAPreconfiguredShellPolicyShouldNotHideTheDockOrSkipFirstLaunch() {
+        store.set(true, forKey: Prefs.Key.leaveShellProfileAlone.rawValue)
+        Prefs.keepExistingDockChoice(in: store)
+        XCTAssertNil(stored)
+        XCTAssertTrue(Prefs.isFirstLaunch(in: store))
+        store.set(true, forKey: Prefs.Key.hasSeenWelcome.rawValue)
+        XCTAssertFalse(Prefs.isFirstLaunch(in: store))
+    }
+
     func testAFirstLaunchShouldWriteNothingAndTakeTheNewDefault() {
         Prefs.keepExistingDockChoice(in: store)
         XCTAssertNil(stored, "a first launch had its Dock choice written for it")

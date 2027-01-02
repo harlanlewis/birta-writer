@@ -29,7 +29,7 @@ public enum ShellPath {
     public static let openMarker = "__BIRTA_PATH_BEGIN__"
     public static let closeMarker = "__BIRTA_PATH_END__"
 
-    /// The one line the shell is asked to run.
+    /// The PATH part of the probe, common to every shell.
     ///
     /// `printenv` rather than `$PATH`, and that is not a style choice. In fish
     /// `PATH` is a LIST, so `"$PATH"` renders it space-separated and every
@@ -54,14 +54,20 @@ public enum ShellPath {
         ["-i", "-l", "-c", script]
     }
 
-    /// The shell to ask: the one the person's account uses, or `/bin/zsh`.
-    ///
-    /// `SHELL` is what Terminal itself opens, so it is the right question.
-    /// The fallback is the macOS default rather than `/bin/sh`, because `sh`
-    /// reads none of the files this is here to read.
-    public static func shell(fromEnvironment environment: [String: String]) -> String {
-        let named = environment["SHELL"] ?? ""
-        return named.hasPrefix("/") ? named : "/bin/zsh"
+    /// Never guess a startup file when neither source identifies a shell.
+    public static func shell(fromEnvironment environment: [String: String],
+                             accountShell: @autoclosure () -> String?) -> String? {
+        if let named = environment["SHELL"], named.hasPrefix("/") { return named }
+        guard let account = accountShell(), account.hasPrefix("/") else { return nil }
+        return account
+    }
+
+    /// Config paths may contain newlines, but not NUL. The optional field
+    /// immediately precedes the PATH marker, after any startup chatter.
+    public static func configDirectory(fromOutput output: Data) -> String? {
+        guard let end = output.range(of: Data(("\0" + openMarker).utf8)),
+              let start = output[..<end.lowerBound].lastIndex(of: 0) else { return nil }
+        return String(bytes: output[(start + 1)..<end.lowerBound], encoding: .utf8)
     }
 
     /// The value between the markers, or nil when the shell never printed one.

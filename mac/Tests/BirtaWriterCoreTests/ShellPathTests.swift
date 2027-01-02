@@ -48,6 +48,14 @@ final class ShellPathTests: XCTestCase {
 
     // MARK: how the shell is asked
 
+    func testAMissingShellShouldUseTheAccountInsteadOfGuessingAProfile() {
+        XCTAssertEqual(ShellPath.shell(fromEnvironment: ["SHELL": "/bin/bash"], accountShell: nil), "/bin/bash")
+        for environment in [[:], ["SHELL": ""], ["SHELL": "zsh"]] {
+            XCTAssertEqual(ShellPath.shell(fromEnvironment: environment, accountShell: "/opt/bin/fish"), "/opt/bin/fish")
+            XCTAssertNil(ShellPath.shell(fromEnvironment: environment, accountShell: nil))
+        }
+    }
+
     /// Login AND interactive. Login alone misses `.zshrc`, which is where a
     /// zsh user's PATH most often is, and zsh has been the macOS default for
     /// years; interactive alone misses `.zprofile`, which is where Homebrew's
@@ -118,15 +126,5 @@ final class ShellPathTests: XCTestCase {
         let path = try XCTUnwrap(askingRealShell(fish), "fish fenced nothing in")
         XCTAssertTrue(path.split(separator: ":").contains("/birta-test-bin"), path)
         XCTAssertFalse(path.contains(" "), "fish rendered its PATH as a list: \(path)")
-    }
-
-    func testTheShellToAskShouldBeTheAccountsOwnOneWithAWorkingDefault() {
-        XCTAssertEqual(ShellPath.shell(fromEnvironment: ["SHELL": "/bin/bash"]), "/bin/bash")
-        // Not `/bin/sh` when there is no answer: `sh` reads none of the files
-        // this exists to read, so a fallback to it would resolve nothing and
-        // look like it had worked.
-        XCTAssertEqual(ShellPath.shell(fromEnvironment: [:]), "/bin/zsh")
-        XCTAssertEqual(ShellPath.shell(fromEnvironment: ["SHELL": ""]), "/bin/zsh")
-        XCTAssertEqual(ShellPath.shell(fromEnvironment: ["SHELL": "zsh"]), "/bin/zsh")
     }
 }
